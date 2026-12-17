@@ -952,12 +952,13 @@ function taskModal(key, copy = false, path = '') {
     if (f.preset.value) f.cron.value = f.preset.value
   }
 }
-function resourceModal(key) {
+async function resourceModal(key) {
   const section = page
   const item = cfg[section].find((v) => keyOf(v) === key)
   const action = item ? '编辑' : '新建'
   if (section === 'variables') {
     const v = item || { id: uid(), enabled: true, tags: [] }
+    let original = ''
     modal(
       item ? '编辑变量 · ' + variableLabels().get(item) : '新建变量',
       field('名称', 'name', v.name, 'required pattern="[A-Za-z_][A-Za-z0-9_]*" ' + (item ? 'readonly' : '')) +
@@ -974,7 +975,7 @@ function resourceModal(key) {
           name: data.name,
           note: data.note,
           enabled: fd.has('enabled'),
-          value: data.value || null,
+          value: data.value && data.value !== original ? data.value : null,
           tags: parseTags(data.labels),
         }),
     )
@@ -992,6 +993,24 @@ function resourceModal(key) {
         input.value = [...tags].join(', ')
         input.oninput()
       }
+    if (item) {
+      const editor = form.elements.value
+      const save = $('[type=submit]', form)
+      editor.disabled = save.disabled = true
+      editor.placeholder = '正在读取变量值…'
+      try {
+        const value = await api('variables/value', { key, revision: formRevision })
+        if (!editor.isConnected) return
+        editor.value = value
+        original = editor.value
+        editor.placeholder = ''
+        editor.disabled = save.disabled = false
+      } catch (e) {
+        if (!editor.isConnected) return
+        editor.placeholder = '读取失败，请重新打开'
+        throw e
+      }
+    }
   } else if (section === 'channels') {
     const c = item || {
       id: uid(),

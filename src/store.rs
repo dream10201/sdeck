@@ -314,6 +314,17 @@ impl Cipher {
 const HISTORY_BYTES: i64 = 24 * 1024 * 1024;
 
 impl Store {
+    fn variable_value(&self, key: &str, revision: u64) -> Result<String> {
+        ensure!(revision == self.revision, "配置已更新，请刷新后再试");
+        ensure!(identifier(key), "变量 ID 无效");
+        self.config
+            .variables
+            .iter()
+            .find(|v| v.key() == key)
+            .context("变量不存在")?
+            .decrypt(&self.key)
+    }
+
     pub fn environment(&self, task: &Task) -> Result<(BTreeMap<String, String>, Vec<String>)> {
         let mut env = BTreeMap::<String, String>::new();
         let mut masks = Vec::new();
@@ -601,6 +612,23 @@ pub async fn state(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VariableRequest {
+    key: String,
+    revision: u64,
+}
+
+pub async fn variable_value(
+    State(app): State<App>,
+    Json(req): Json<VariableRequest>,
+) -> Api<Json<String>> {
+    Ok(Json(
+        app.query(move |db| db.variable_value(&req.key, req.revision))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
 pub struct Update {
     config: Config,
     revision: u64,
@@ -799,6 +827,10 @@ mod tests {
         assert_eq!(env.len(), 1);
         assert_eq!(env["TOKEN"], "A&B&A");
         assert_eq!(masks, ["A&B&A", "A", "B"]);
+        let revision = db.revision;
+        assert_eq!(db.variable_value("second", revision)?, "B");
+        assert_eq!(db.variable_value("off", revision)?, "disabled");
+        assert!(db.variable_value("TOKEN", revision).is_err());
 
         let mut edit = db.config.clone();
         for v in &mut edit.variables {
@@ -806,6 +838,8 @@ mod tests {
         }
         edit.variables[3].value = Some("C".into());
         db.update(edit, db.revision)?;
+        assert!(db.variable_value("second", revision).is_err());
+        assert_eq!(db.variable_value("second", db.revision)?, "C");
         assert_eq!(db.environment(&task)?.0["TOKEN"], "A&C&A");
         task.vars = vec!["second".into()];
         assert_eq!(db.environment(&task)?.0["TOKEN"], "C");
@@ -847,11 +881,7 @@ mod tests {
             .sql
             .query_row("SELECT body FROM config WHERE id=1", [], |r| r.get(0))?;
         assert!(!stored.contains(value));
-        assert_eq!(
-            db.key
-                .open("TOKEN", db.config.variables[0].value.as_deref().unwrap())?,
-            value
-        );
+        assert_eq!(db.variable_value("TOKEN", db.revision)?, value);
         drop(db);
         fs::remove_dir_all(dir)?;
         Ok(())

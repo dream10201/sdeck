@@ -145,6 +145,7 @@ fn router(app: App) -> Router {
     let api = Router::new()
         .route("/state", get(store::state))
         .route("/config", post(store::save))
+        .route("/variables/value", post(store::variable_value))
         .route("/history", get(store::history).delete(store::clear))
         .route(
             "/messages",
