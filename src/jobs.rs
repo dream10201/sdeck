@@ -325,12 +325,7 @@ impl Execution {
         let command = if main { self.task.command.as_str() } else { "" };
         let mut cmd = task_command(&app.data, file.as_deref(), command)?;
         let work = files::resolve(&app.data, &format!("work/{}", self.task.id))?;
-        let cwd = if self.task.cwd.is_empty() {
-            work.clone()
-        } else {
-            files::resolve(&work, &self.task.cwd)?
-        };
-        std::fs::create_dir_all(&cwd)?;
+        std::fs::create_dir_all(&work)?;
         let dirs = self
             .task
             .read_dirs
@@ -338,8 +333,20 @@ impl Execution {
             .map(|d| files::resolve(&self.root, d))
             .collect::<Result<Vec<_>>>()?;
         cmd.env_clear();
-        sandbox::apply(&mut cmd, &app.data, &work, file.as_deref(), &dirs)
-            .context("无法启用脚本隔离")?;
+        sandbox::apply(
+            &mut cmd,
+            &app.data,
+            &work,
+            &self.root,
+            file.as_deref(),
+            &dirs,
+        )
+        .context("无法启用脚本隔离")?;
+        if !self.task.cwd.is_empty() {
+            let cwd = files::resolve(&work, &self.task.cwd)?;
+            std::fs::create_dir_all(&cwd)?;
+            cmd.current_dir(cwd);
+        }
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
         cmd.env("HOME", &work)
@@ -352,7 +359,6 @@ impl Execution {
                 "SDECK_FILE",
                 file.as_deref().unwrap_or_else(|| FilePath::new("")),
             )
-            .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(fd.try_clone()?)
             .stderr(fd)
@@ -610,6 +616,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nested_script_runs_in_its_own_writable_tree() -> Result<()> {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+        let data =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let work = data.join("work");
+        let root = data.join("scripts");
+        let project = root.join("group/app");
+        let file = project.join("main.sh");
+        let helper = project.join("bin/helper");
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(project.join("bin"))?;
+        fs::create_dir(root.join("group/other"))?;
+        fs::create_dir(root.join("shared"))?;
+        for path in ["group/private", "group/other/secret", "shared/input"] {
+            fs::write(root.join(path), "value\n")?;
+        }
+        symlink("../private", project.join("link"))?;
+        fs::write(
+            &helper,
+            "#!/usr/bin/env bash\nread value < state; echo \"$value\" > bin/result\n",
+        )?;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700))?;
+        fs::write(
+            &file,
+            r#"
+            set -eu
+            read value < ../../shared/input
+            echo "$value" > state
+            ./bin/helper
+            for f in ../private ../other/secret link; do
+                if read denied < "$f"; then exit 1; fi
+                if echo bad > "$f"; then exit 2; fi
+            done
+            if echo bad > ../../shared/input; then exit 3; fi
+            exit 0
+        "#,
+        )?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&file).env_clear();
+        let result = sandbox::apply(
+            &mut cmd,
+            &data,
+            &work,
+            &root,
+            Some(&file),
+            &[root.join("shared")],
+        );
+        if sandbox::abi().is_ok() {
+            result?;
+            let output = cmd.output().await?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(fs::read_to_string(project.join("bin/result"))?, "value\n");
+        } else {
+            assert!(result.is_err());
+        }
+        fs::remove_dir_all(data)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn script_and_children_have_a_private_work_directory() -> Result<()> {
         use std::fs;
         let dir =
@@ -628,7 +701,7 @@ mod tests {
             fs::write(dir.join(f), "private\n")?;
         }
         let mut cmd = Command::new("/bin/sh");
-        cmd.env_clear().current_dir(&work).arg("-c").arg(
+        cmd.env_clear().arg("-c").arg(
             r#"
             set -eu
             read own < ../script
@@ -646,7 +719,7 @@ mod tests {
             exit 0
         "#,
         );
-        let result = sandbox::apply(&mut cmd, &dir, &work, Some(&source), &[common]);
+        let result = sandbox::apply(&mut cmd, &dir, &work, &dir, Some(&source), &[common]);
         if sandbox::abi().is_ok() {
             result?;
             let out = cmd.output().await?;
@@ -841,7 +914,7 @@ pub(crate) mod sandbox {
         work: &Path,
     ) -> Result<(tokio::process::Child, OwnedFd)> {
         use libc::*;
-        setup(&mut cmd, data, work, None, &[], true)?;
+        setup(&mut cmd, data, work, None, None, &[], true)?;
         let handle = tokio::runtime::Handle::current();
         // The listener filter is inherited by the installer and must never attach to a runtime worker.
         std::thread::Builder::new()
@@ -883,10 +956,13 @@ pub(crate) mod sandbox {
         cmd: &mut Command,
         data: &Path,
         work: &Path,
+        root: &Path,
         script: Option<&Path>,
         dirs: &[PathBuf],
     ) -> Result<()> {
-        setup(cmd, data, work, script, dirs, false)
+        let project = script.and_then(Path::parent).filter(|&dir| dir != root);
+        cmd.current_dir(project.unwrap_or(work));
+        setup(cmd, data, work, script, project, dirs, false)
     }
 
     fn setup(
@@ -894,6 +970,7 @@ pub(crate) mod sandbox {
         data: &Path,
         work: &Path,
         script: Option<&Path>,
+        project: Option<&Path>,
         dirs: &[PathBuf],
         install: bool,
     ) -> Result<()> {
@@ -901,26 +978,37 @@ pub(crate) mod sandbox {
         let rules = Rules::new(version)?;
         let program = Path::new(cmd.as_std().get_program());
         rules.allow(program, READ | EXEC)?;
-        if let Some(script) = script {
-            rules.allow(script, READ | EXEC)?;
+        if let Some(dir) = project {
+            rules.allow(dir, WORK | EXEC)?;
+        } else if let Some(file) = script {
+            rules.allow(file, READ | EXEC)?;
         }
         let mut search = vec![data.join(crate::packages::venv()).join("bin")];
         if install {
             search.push(data.join("node_modules/.bin"));
         }
         let shell = program.file_name().is_some_and(|p| p == "bash");
-        if shell {
+        if shell || project.is_some() {
             for name in ["node", "python3", "java"] {
                 if let Ok(path) = runtime(name) {
                     rules.allow(&path, READ | EXEC)?;
                     search.push(path.parent().unwrap().to_owned());
                 }
             }
+        }
+        if shell {
             for bin in ["/usr/bin", "/usr/local/bin"] {
                 let bin = Path::new(bin);
                 if bin.is_dir() {
                     ensure!(!data.starts_with(bin), "数据目录与系统命令目录重叠");
                     rules.allow(bin, READ | EXEC)?;
+                }
+            }
+        } else if project.is_some() {
+            for interpreter in ["/bin/sh", "/bin/bash", "/usr/bin/env"] {
+                let path = Path::new(interpreter);
+                if path.is_file() {
+                    rules.allow(path, READ | EXEC)?;
                 }
             }
         }

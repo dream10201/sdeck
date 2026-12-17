@@ -838,6 +838,7 @@ function taskModal(key, copy = false, path = '') {
     `
     ${field('任务名称', 'name', t.name + (copy ? ' 副本' : ''), 'required maxlength="128" autofocus')}
     ${pathField('任务文件 · 留空仅运行命令', 'path', t.path)}
+    <small id="directoryHint" aria-live="polite"></small>
     <div class="command"><div class="row"><label for="command">运行命令</label><span class="spacer"></span><button id="resetCommand" class="link" type="button">恢复自动命令</button></div>
     <textarea id="command" name="command" rows="2" spellcheck="false" autocapitalize="off" placeholder="输入 Bash 命令或选择任务文件">${html(t.command || defaultCommand(t.path))}</textarea>
     <small>自定义命令使用 Bash。<code>"$SDECK_FILE"</code> 引用所选文件，<code>"$@"</code> 引用任务参数。</small>
@@ -849,13 +850,14 @@ function taskModal(key, copy = false, path = '') {
     <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(copy ? [] : t.vars)}</div></details>
     <details><summary>任务参数与目录权限</summary><div class="stack">
     <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
-    ${field('工作子目录', 'cwd', t.cwd, 'placeholder="相对于此任务的独立工作目录"')}
-    <small>任务独享可写工作区。脚本只读，授权目录及其子目录中的文件对本任务可见。</small>
+    ${field('工作子目录 · 选填', 'cwd', t.cwd, 'placeholder="留空自动选择"')}
+    <small>填写后从任务独立工作区下的指定子目录运行，脚本权限不变。额外只读目录包含其所有子目录。</small>
     <div id="readDirs">${readDirs(copy ? [] : t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
     </div></details>
     <details><summary>重试与执行策略</summary><div class="stack">
     <div class="pair">${num('重试次数', 'retries', t) + num('重试间隔（秒）', 'interval', t) + num('随机延迟上限（秒）', 'jitter', t) + num('保留记录 · 0 使用全局上限', 'keep', t)}
-    </div>${pathField('前置脚本', 'before', t.before) + pathField('后置脚本', 'after', t.after)}</div></details>`,
+    </div>${pathField('前置脚本', 'before', t.before) + pathField('后置脚本', 'after', t.after)}
+    <small>前置、主脚本和后置脚本分别按各自所在目录授权。</small></div></details>`,
     async (v, fd) => {
       const task = {
         ...t,
@@ -881,6 +883,13 @@ function taskModal(key, copy = false, path = '') {
     f.command.required = !f.path.value
     $('#resetCommand').hidden = !f.path.value
     $('#javaHint').hidden = fileKind(f.path.value) !== 'JAR'
+    const path = f.path.value.trim()
+    const dir = parentPath(path)
+    $('#directoryHint').textContent = dir
+      ? `默认从「${dir}/」运行，可读写和执行该目录及子目录中的文件，包括其他脚本。`
+      : path
+        ? '根目录下的脚本默认只能读取自身，工作目录为任务独立工作区。'
+        : '纯命令默认从任务独立工作区运行。'
   }
   f.path.oninput = () => updateCommand()
   $('#resetCommand').onclick = () => updateCommand(true)
