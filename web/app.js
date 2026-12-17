@@ -337,6 +337,14 @@ function variableLabels() {
 function tagSelect(id, current = '', tags = variableTags()) {
   return `<select id="${id}" aria-label="按标签筛选"><option value="">全部标签</option>${options(tags, current)}</select>`
 }
+function variableFilter(search, tag) {
+  const text = search.trim().toLowerCase()
+  return (v) =>
+    (!tag || v.tags.includes(tag)) &&
+    (!text ||
+      (v.name + ' ' + v.note).toLowerCase().includes(text) ||
+      v.tags.some((t) => t.toLowerCase().startsWith(text)))
+}
 const showTags = (tags) => tags.map((tag) => `<span class="chip">${html(tag)}</span>`).join('')
 const parseTags = (value) => [
   ...new Set(
@@ -367,9 +375,7 @@ function resources() {
   const tags = env ? variableTags() : []
   const tagged = tags.length > 0
   if (env && !tags.includes(filter)) filter = ''
-  const list = cfg[page].filter(
-    (v) => matches(v.name, v.note, ...(v.tags || [])) && (!env || !filter || v.tags.includes(filter)),
-  )
+  const list = cfg[page].filter(env ? variableFilter(query, filter) : (v) => matches(v.name, v.note))
   const head = env ? ['变量名称', '标签', '状态', '操作'] : ['渠道名称', '服务', '触发条件', '状态', '操作']
   const rows = slice(list).map((v) => {
     const key = keyOf(v),
@@ -397,7 +403,7 @@ function resources() {
         : '按执行结果和日志内容推送消息。',
       (tagged ? btn('editTags', '管理标签') : '') + add('新建' + label),
     ) +
-    `<section class="panel">${toolbar(tagged ? tagSelect('filter', filter, tags) : '', env ? '搜索名称、备注或标签…' : '搜索渠道名称…') + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
+    `<section class="panel">${toolbar(tagged ? tagSelect('filter', filter, tags) : '', env ? '搜索名称、备注或标签前缀…' : '搜索渠道名称…') + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
   )
 }
 function records(data) {
@@ -808,7 +814,7 @@ function variablePicker(selected) {
   if (!cfg.variables.length) return '<small>暂无环境变量。任务默认不注入任何面板变量。</small>'
   const names = variableLabels()
   return `<div class="vars">
-    <div class="row"><input type="search" id="varSearch" aria-label="搜索变量" placeholder="搜索变量名、备注…">${tagSelect('varTag')}</div>
+    <div class="row"><input type="search" id="varSearch" aria-label="搜索变量" placeholder="搜索名称、备注或标签前缀…">${tagSelect('varTag')}</div>
     <div class="row"><button type="button" id="pickVars">全选筛选结果</button><button type="button" id="clearVars">取消筛选结果</button><small id="varStats" aria-live="polite"></small></div>
     <div class="varList">${cfg.variables.map((v) => `<label><input type="checkbox" name="vars" value="${html(keyOf(v))}" ${selected.includes(keyOf(v)) ? 'checked' : ''}><span><b>${html(names.get(v))}</b>${v.enabled ? '' : ' · 已停用'}<small>${html(v.note)}</small></span><span>${showTags(v.tags)}</span></label>`).join('')}<p hidden>没有匹配的变量</p></div>
     <small>只注入勾选且启用的项。同名值按列表顺序用 &amp; 连接，新增同名或同标签项不会自动授权。</small></div>`
@@ -820,15 +826,14 @@ function bindVariables() {
     boxes = $$('input[name=vars]', form),
     vars = cfg.variables
   function update(select) {
-    const query = search.value.trim().toLowerCase()
+    const matchesVariable = variableFilter(search.value, tag.value)
     let visible = 0,
       checked = 0,
       eligible = 0,
       removable = 0
     boxes.forEach((box, i) => {
       const v = vars[i]
-      const match =
-        (!tag.value || v.tags.includes(tag.value)) && (v.name + ' ' + v.note).toLowerCase().includes(query)
+      const match = matchesVariable(v)
       box.parentElement.hidden = !match
       if (match) {
         visible++
