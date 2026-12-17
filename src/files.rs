@@ -340,7 +340,7 @@ fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
         budget -= text.len();
         if config {
             ensure!(cfg.is_none(), "配置重复");
-            cfg = Some(serde_json::from_str(&text)?);
+            cfg = Some(Config::decode(&text)?);
         } else {
             let dest = resolve(dir, path)?;
             fs::create_dir_all(dest.parent().unwrap())?;

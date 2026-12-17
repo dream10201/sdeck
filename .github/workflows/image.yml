@@ -38,6 +38,7 @@ jobs:
       - uses: docker/build-push-action@v7
         with:
           context: .
+          pull: true
           platforms: linux/${{ matrix.arch }}
           provenance: false
           load: true
@@ -57,7 +58,9 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8052/api/state)" = 401
           docker exec sdeck sh -c 'test -s /dev/shm/sdeck-*/runs.db'
           docker exec sdeck node --version
+          docker exec sdeck npm --version
           docker exec sdeck python3 --version
+          docker exec sdeck python3 -m pip --version
           docker stop sdeck
       - uses: docker/login-action@v4
         with:

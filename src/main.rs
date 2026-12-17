@@ -165,6 +165,7 @@ fn router(app: App) -> Router {
             post(files::extract).layer(DefaultBodyLimit::max(files::MAX_ARCHIVE)),
         )
         .route("/packages", get(packages::list).post(packages::change))
+        .route("/packages/system", post(packages::apply_system))
         .route("/run/{id}", post(jobs::run))
         .route("/stop/{id}", post(jobs::stop))
         .route("/output/{id}", get(jobs::output))
@@ -240,6 +241,13 @@ async fn main() -> Result<()> {
     let addr = env::var("SDECK_LISTEN").unwrap_or_else(|_| "127.0.0.1:8052".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("SDeck {addr}");
+    if let Err(e) = packages::install_system(&app).await {
+        eprintln!("系统库安装失败 {e:#}");
+        app.db
+            .lock()
+            .unwrap()
+            .message("系统库", &format!("安装失败 · {e}"))?;
+    }
     let scheduler = tokio::spawn(jobs::scheduler(app.clone()));
     let shutdown = app.clone();
     axum::serve(listener, router(app.clone()))

@@ -1,6 +1,6 @@
 use crate::{
     Api, App, Error, auth, files,
-    store::{Channel, Task},
+    store::{Channel, ChannelKind, Task},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
@@ -143,7 +143,9 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
         }
         let mut env=vec![];
         let mut secrets=vec![];
-        for v in db.config.variables.iter().filter(|v|v.enabled && (task.all_vars || task.vars.contains(&v.name))){
+        for v in db.config.variables.iter().filter(|v| {
+            v.enabled && task.vars.as_ref().is_none_or(|names| names.contains(&v.name))
+        }) {
             let value=v.value.as_deref().context("变量值缺失")?;
             if v.secret {
                 let plain=db.key.open(&v.name,value)?;
@@ -290,8 +292,8 @@ impl Execution {
 
     async fn execute(&self, app: &App, path: &str, main: bool) -> Result<bool> {
         let file = files::resolve(&self.root, path)?;
-        let env_python = app.data.join("venv/bin/python");
         let mut cmd = if path.ends_with(".py") {
+            let env_python = app.data.join(crate::packages::python());
             let mut p = if env_python.is_file() {
                 Command::new(env_python)
             } else {
@@ -481,16 +483,9 @@ async fn finish(app: App, id: i64, exec: Execution, mut stop: watch::Receiver<bo
 
 async fn deliver(app: &App, channel: Channel, url: String, body: &str) -> Api<StatusCode> {
     let request = app.http.post(url);
-    let req = match channel.kind.as_str() {
-        "feishu" => request.json(&json!({"msg_type":"text","content":{"text":body}})),
-        "wecom" | "dingtalk" => request.json(&json!({"msgtype":"text","text":{"content":body}})),
-        "telegram" => request.json(&json!({"chat_id":channel.target,"text":body})),
-        "bark" => request.json(&json!({"title":"SDeck","body":body})),
-        "gotify" => request.json(&json!({"title":"SDeck","message":body})),
-        "serverchan" => request.form(&[("title", "SDeck"), ("desp", body)]),
-        "pushplus" => request.json(&json!({"title":"SDeck","content":body})),
-        "ntfy" => request.body(body.to_string()),
-        _ => request.json(&json!({"text":body})),
+    let req = match channel.kind {
+        ChannelKind::Wecom => request.json(&json!({"msgtype":"text","text":{"content":body}})),
+        ChannelKind::Webhook => request.json(&json!({"text":body})),
     };
     let ok = req.send().await.is_ok_and(|r| r.status().is_success());
     let result = if ok { "已发送" } else { "发送失败" };

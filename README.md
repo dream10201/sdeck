@@ -12,6 +12,14 @@ docker run -d --name sdeck --restart unless-stopped \
   --env-file .env ghcr.io/dream10201/sdeck:latest
 ```
 
+每次发布时拉取 Node.js Current 和 Python 3 的最新稳定镜像。Python 虚拟环境按主次版本隔离，跨版本升级后需要为新环境安装依赖。
+
+### 系统库
+
+在「语言与依赖 → 系统库」中填写 Debian 包名，每行一个。保存时立即安装，启动时自动补装缺失的包。清单随配置持久化，软件包由 APT 安装到容器系统。移出清单不会卸载软件包。
+
+系统库安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。默认容器用户为 UID 1000。
+
 ## OAuth 2.0
 
 选择一组配置写入 `.env`，替换示例域名并填入应用凭据和用户 ID。以下示例的回调地址均为 `https://sdeck.example.com/oauth/callback`。除回环地址外，所有地址均须使用 HTTPS。
@@ -58,7 +66,8 @@ TZ=Asia/Shanghai
 
 ## 数据
 
-- `/data` 包含 SQLite 数据库、脚本、依赖和机密密钥。容器用户 UID 为 1000。
+- `/data` 包含 SQLite 数据库、脚本、语言依赖和机密密钥。
+- 新任务默认注入全部启用的变量与机密。升级前已限制变量范围的任务沿用原配置。
 - 执行记录和输出默认存放在 `/dev/shm` 的 tmpfs 中，容器重启后清空。日志库按条数和 24 MiB 容量清理最旧的已结束记录，运行中的记录保留。`SDECK_LOG_DIR` 可指定其他日志目录。
 - 登录、调度和通知消息仍保存在 `/data/sdeck.db`。升级前的执行记录保留在原库中，不再出现在面板里。
 - 面板 ZIP 备份包含配置和 UTF-8 脚本文件，不包含密钥、历史和依赖。跨实例恢复加密数据需要原 `/data/key`。

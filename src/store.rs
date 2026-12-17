@@ -1,4 +1,4 @@
-use crate::{Api, App, auth, files, jobs};
+use crate::{Api, App, auth, files, jobs, packages};
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Extension, Json,
@@ -37,10 +37,8 @@ pub struct Task {
     pub retries: u32,
     pub interval: u64,
     pub jitter: u64,
-    pub tags: Vec<String>,
     pub args: Vec<String>,
-    pub vars: Vec<String>,
-    pub all_vars: bool,
+    pub vars: Option<Vec<String>>,
     pub before: String,
     pub after: String,
     pub cwd: String,
@@ -55,7 +53,13 @@ pub struct Variable {
     pub secret: bool,
     pub enabled: bool,
     pub note: String,
-    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelKind {
+    Webhook,
+    Wecom,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,12 +68,11 @@ pub struct Channel {
     pub id: String,
     pub name: String,
     pub url: Option<String>,
-    pub kind: String,
+    pub kind: ChannelKind,
     pub enabled: bool,
     pub trigger: String,
     pub tasks: Vec<String>,
     pub filter: String,
-    pub target: String,
     pub template: String,
 }
 
@@ -78,8 +81,9 @@ pub struct Channel {
 pub struct Config {
     pub tasks: Vec<Task>,
     pub variables: Vec<Variable>,
-    pub tags: Vec<String>,
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub system_packages: Vec<String>,
     pub session_hours: u64,
     pub page_size: u32,
     pub history_limit: u32,
@@ -91,7 +95,7 @@ impl Default for Config {
         Self {
             tasks: vec![],
             variables: vec![],
-            tags: vec![],
+            system_packages: vec![],
             channels: vec![],
             session_hours: 168,
             page_size: 20,
@@ -116,6 +120,33 @@ fn unique<'a>(items: impl Iterator<Item = &'a str>) -> bool {
 }
 
 impl Config {
+    pub fn decode(body: &str) -> Result<Self> {
+        let mut config: serde_json::Value = serde_json::from_str(body)?;
+        if let Some(fields) = config.as_object_mut()
+            && fields.remove("tags").is_some()
+        {
+            for key in ["tasks", "variables"] {
+                if let Some(items) = fields.get_mut(key).and_then(|v| v.as_array_mut()) {
+                    for item in items.iter_mut().filter_map(|v| v.as_object_mut()) {
+                        item.remove("tags");
+                        if item.remove("all_vars") == Some(json!(true)) {
+                            item.remove("vars");
+                        }
+                    }
+                }
+            }
+            if let Some(items) = fields.get_mut("channels").and_then(|v| v.as_array_mut()) {
+                items.retain_mut(|c| {
+                    if let Some(fields) = c.as_object_mut() {
+                        fields.remove("target");
+                    }
+                    matches!(c["kind"].as_str(), Some("webhook" | "wecom"))
+                });
+            }
+        }
+        Ok(serde_json::from_value(config)?)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=8760).contains(&self.session_hours)
@@ -127,17 +158,15 @@ impl Config {
         ensure!(
             unique(self.tasks.iter().map(|t| t.id.as_str()))
                 && unique(self.variables.iter().map(|v| v.name.as_str()))
-                && unique(self.tags.iter().map(String::as_str))
                 && unique(self.channels.iter().map(|c| c.id.as_str())),
             "名称或 ID 重复、为空或过长"
         );
-        let tags = |ts: &[String]| ts.iter().all(|s| self.tags.contains(s));
+        packages::validate_system(&self.system_packages)?;
         for v in &self.variables {
             ensure!(
                 identifier(&v.name)
                     && !v.name.contains('-')
                     && !v.name.starts_with(|c: char| c.is_ascii_digit())
-                    && tags(&v.tags)
                     && v.value
                         .as_ref()
                         .is_some_and(|v| !v.contains('\0') && v.len() <= 90000),
@@ -150,7 +179,6 @@ impl Config {
                 identifier(&t.id)
                     && !t.name.trim().is_empty()
                     && t.name.len() <= 256
-                    && tags(&t.tags)
                     && t.timeout <= 604800
                     && t.retries <= 20
                     && t.interval <= 86400
@@ -159,6 +187,7 @@ impl Config {
                     && t.args.iter().all(|a| !a.contains('\0'))
                     && t.vars
                         .iter()
+                        .flatten()
                         .all(|s| self.variables.iter().any(|v| &v.name == s)),
                 "任务 {} 配置无效",
                 t.name
@@ -179,19 +208,6 @@ impl Config {
                 identifier(&c.id)
                     && !c.name.trim().is_empty()
                     && c.url.is_some()
-                    && matches!(
-                        c.kind.as_str(),
-                        "webhook"
-                            | "feishu"
-                            | "dingtalk"
-                            | "wecom"
-                            | "telegram"
-                            | "bark"
-                            | "ntfy"
-                            | "gotify"
-                            | "serverchan"
-                            | "pushplus"
-                    )
                     && matches!(c.trigger.as_str(), "all" | "success" | "failure")
                     && c.tasks
                         .iter()
@@ -306,7 +322,7 @@ impl Store {
         let (config, root) = match row {
             Some((body, dir)) => {
                 ensure!(identifier(&dir), "脚本目录异常");
-                (serde_json::from_str(&body)?, data.join(dir))
+                (Config::decode(&body)?, data.join(dir))
             }
             None => (Config::default(), data.join("scripts")),
         };
@@ -583,6 +599,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn upgrade_keeps_existing_variable_access_and_supported_channels() -> Result<()> {
+        let mut old = serde_json::to_value(Config::default())?;
+        old.as_object_mut().unwrap().remove("system_packages");
+        old["tags"] = json!(["daily"]);
+        let mut task = json!({"id":"t","name":"job","path":"test.py","cron":"","enabled":true,
+            "parallel":false,"pinned":false,"note":"","timeout":0,"retries":0,"interval":0,
+            "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0});
+        let new: Task = serde_json::from_value(task.clone())?;
+        assert!(new.vars.is_none());
+        task["all_vars"] = json!(false);
+        task["vars"] = json!([]);
+        task["tags"] = json!(["daily"]);
+        old["tasks"] = json!([task]);
+        old["channels"] = json!([{"kind":"obsolete"},{"kind":"wecom","target":"","id":"c",
+            "name":"test","url":"encrypted","enabled":true,"trigger":"all","filter":"","template":"","tasks":[]}]);
+        let config = Config::decode(&old.to_string())?;
+        config.validate()?;
+        assert_eq!(config.tasks[0].vars, Some(Vec::new()));
+        assert_eq!(config.channels.len(), 1);
+        assert!(matches!(config.channels[0].kind, ChannelKind::Wecom));
+        old["tasks"][0]["all_vars"] = json!(true);
+        assert!(Config::decode(&old.to_string())?.tasks[0].vars.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn ciphertext_is_bound_to_its_name() -> Result<()> {
         let key = Cipher(LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, &auth::random::<32>()).unwrap(),
@@ -651,17 +693,17 @@ mod tests {
         fs::create_dir(&dir)?;
         let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
         let mut config = db.config.clone();
-        config.tags.push("daily".into());
+        config.system_packages.push("libxml2".into());
         let old = db.revision;
         db.update(config.clone(), old)?;
         assert!(db.update(Config::default(), old).is_err());
-        config.tags.push("daily".into());
+        config.system_packages.push("libxml2".into());
         assert!(db.update(config, db.revision).is_err());
         db.sql
             .execute("INSERT INTO logs.runs(status) VALUES('running')", [])?;
         drop(db);
         let db = Store::open(&dir, &dir.join("tmpfs"))?;
-        assert_eq!(db.config.tags, ["daily"]);
+        assert_eq!(db.config.system_packages, ["libxml2"]);
         let status: String = db
             .sql
             .query_row("SELECT status FROM logs.runs", [], |r| r.get(0))?;

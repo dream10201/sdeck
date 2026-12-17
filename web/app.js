@@ -12,7 +12,6 @@ const paths = {
   files: 'M8 6 2 12l6 6m8-12 6 6-6 6m-2-15-4 18',
   history: 'M3 11a9 9 0 1 1 2 7M3 4v7h6m3-4v6l4 2',
   variables: 'M9 4H7q-2 0-2 2v4l-3 2 3 2v4q0 2 2 2h2m6-16h2q2 0 2 2v4l3 2-3 2v4q0 2-2 2h-2',
-  tags: 'M3 3h9l10 10-9 9L3 12zM8 8h.1v.1H8z',
   packages: 'M3 7 12 2l9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5',
   channels: 'M3 10 21 3l-7 18-4-8zm7 3L21 3',
   messages: 'M4 17h16l-2-3V9a6 6 0 0 0-12 0v5zM10 20q2 3 4 0',
@@ -45,7 +44,6 @@ const labels = {
   files: '脚本编辑',
   history: '执行历史',
   variables: '环境变量',
-  tags: '标签管理',
   packages: '语言与依赖',
   channels: '消息通知',
   messages: '消息记录',
@@ -72,7 +70,6 @@ const empty = (message, action = '') =>
   `<div class="empty">${icon('folder')}<p>${html(message)}</p>${action}</div>`
 const badge = (status) =>
   status ? `<span class="badge ${status}">${statuses[status]}</span>` : '<small>尚未运行</small>'
-const tags = (list) => list.map((s) => `<span class="tag">${html(s)}</span>`).join('')
 const uid = () => crypto.randomUUID()
 let fmt, day
 const date = (ts) => (ts ? fmt.format(new Date(ts * 1000)) : '—')
@@ -108,7 +105,6 @@ let page = route(),
   live,
   query = '',
   filter = '',
-  tag = '',
   offset = 0,
   historyTask = '',
   selection = new Set()
@@ -208,10 +204,6 @@ function pages(total, more = total > (offset + 1) * cfg.page_size) {
 const slice = (rows) => rows.slice(offset * cfg.page_size, (offset + 1) * cfg.page_size)
 const statusFilter = (values) =>
   `<select id="filter" aria-label="状态筛选">${options({ '': '全部状态', ...values }, filter)}</select>`
-const tagFilter = () =>
-  cfg.tags.length
-    ? `<select id="tag" aria-label="按标签筛选">${options({ '': '全部标签' }, tag)}${options(cfg.tags, tag)}</select>`
-    : ''
 const cronText = (t) => (!t.cron ? '仅手动' : t.cron === '@startup' ? '启动时' : t.cron)
 const fileLabel = (path) =>
   `<span class="fileLabel ${path.endsWith('.py') ? 'py' : 'js'}">${path.endsWith('.py') ? 'Py' : 'JS'}</span>`
@@ -274,8 +266,7 @@ function tasks() {
   const list = cfg.tasks
     .filter(
       (t) =>
-        matches(t.name, t.path, t.note, ...t.tags) &&
-        (!tag || t.tags.includes(tag)) &&
+        matches(t.name, t.path, t.note) &&
         (!filter ||
           (filter === 'running'
             ? state.running.some((r) => r.task === t.id)
@@ -290,7 +281,7 @@ function tasks() {
       busy = state.running.find((r) => r.task === t.id)
     return [
       `<input class="pick" type="checkbox" aria-label="选择 ${html(t.name)}" data-key="${t.id}" ${selection.has(t.id) ? 'checked' : ''}>`,
-      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}${tags(t.tags)}<small>${html(t.path)}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
+      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${html(t.path)}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
       `<code>${html(cronText(t))}</code><small>${date(state.next[t.id])}</small>`,
       `${badge(busy ? 'running' : last?.status)}<small>${date(last?.started)}</small>`,
       `<button role="switch" aria-label="启用 ${html(t.name)}" aria-checked="${t.enabled}" data-act="toggle" data-id="${t.id}"></button>`,
@@ -299,39 +290,22 @@ function tasks() {
   })
   return (
     title('调度管理', `共 ${cfg.tasks.length} 个脚本任务 · UTC${state.zone}`, add('新建脚本任务')) +
-    `<section class="panel">${toolbar(statusFilter({ enabled: '已启用', disabled: '已停用', running: '运行中' }) + tagFilter() + batch, '搜索任务、脚本或标签…')}
+    `<section class="panel">${toolbar(statusFilter({ enabled: '已启用', disabled: '已停用', running: '运行中' }) + batch, '搜索任务、脚本或备注…')}
     ${table(['<input type="checkbox" id="pickAll" aria-label="选择本页">', '任务 / 脚本', '计划 / 下次执行', '最近执行', '启用', '操作'], data, '暂无任务，点击「新建脚本任务」开始') + pages(list.length)}</section>`
   )
 }
 function resources() {
-  const env = page === 'variables',
-    channels = page === 'channels'
-  const label = env ? '变量' : channels ? '通知渠道' : '标签'
-  const list = cfg[page].filter((v) =>
-    page === 'tags'
-      ? matches(v)
-      : matches(v.name, v.note, ...(v.tags || [])) && (!tag || v.tags.includes(tag)),
-  )
-  const head = env
-    ? ['名称', '值', '标签', '状态', '操作']
-    : channels
-      ? ['渠道名称', '服务', '触发条件', '状态', '操作']
-      : ['标签', '关联任务', '关联变量', '操作']
+  const env = page === 'variables'
+  const label = env ? '变量' : '通知渠道'
+  const list = cfg[page].filter((v) => matches(v.name, v.note))
+  const head = env ? ['名称', '值', '状态', '操作'] : ['渠道名称', '服务', '触发条件', '状态', '操作']
   const rows = slice(list).map((v) => {
-    if (page === 'tags')
-      return [
-        tags([v]),
-        btn('tagTasks', cfg.tasks.filter((t) => t.tags.includes(v)).length + ' 个任务', v, 'link'),
-        btn('tagVars', cfg.variables.filter((t) => t.tags.includes(v)).length + ' 个变量', v, 'link'),
-        tools(v),
-      ]
     const key = v.id || v.name,
       enabled = v.enabled ? '<span class="badge success">已启用</span>' : '<small>已停用</small>'
     return env
       ? [
           `<b>${html(v.name)}</b><small>${html(v.note)}</small>`,
           v.secret ? icon('lock') + ' ••••••' : html(v.value),
-          tags(v.tags),
           enabled,
           tools(key),
         ]
@@ -346,14 +320,10 @@ function resources() {
   return (
     title(
       labels[page],
-      env
-        ? '变量和机密按任务注入，机密值不回显。'
-        : channels
-          ? '按执行结果和日志内容推送消息。'
-          : '用标签整理任务和环境变量。',
+      env ? '新任务默认读取所有已启用的变量和机密。机密值不回显。' : '按执行结果和日志内容推送消息。',
       add('新建' + label),
     ) +
-    `<section class="panel">${toolbar(env ? tagFilter() : '') + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
+    `<section class="panel">${toolbar() + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
   )
 }
 function records(data) {
@@ -373,7 +343,7 @@ function records(data) {
     : table(
         ['类别', '内容', '时间'],
         data.rows.map((m) => [
-          tags([m.kind]),
+          `<span class="badge">${html(m.kind)}</span>`,
           `${m.seen ? '' : '<span class="dot"></span>'}${html(m.body)}`,
           date(m.created),
         ]),
@@ -382,7 +352,9 @@ function records(data) {
   return (
     title(
       labels[page],
-      logs ? '执行记录与输出默认保存在 tmpfs，超过 24 MiB 时清理旧记录，容器重启后清空。' : '登录、调度和通知记录。',
+      logs
+        ? '执行记录与输出默认保存在 tmpfs，超过 24 MiB 时清理旧记录，容器重启后清空。'
+        : '登录、调度和通知记录。',
       (logs ? '' : btn('read', '全部已读')) + btn('clear', '清空记录', '', 'danger', 'delete'),
     ) +
     `<section class="panel">${toolbar(extra, logs ? '搜索任务名称…' : '搜索消息…') + rows + pages(null, data.more)}</section>`
@@ -400,9 +372,14 @@ function deps() {
     ]
   })
   return (
-    title('语言与依赖', '管理脚本使用的 npm 和 pip 依赖。', add('安装依赖')) +
+    title(
+      '语言与依赖',
+      '管理系统库和脚本依赖。',
+      btn('libraries', '系统库', '', '', 'packages') + add('安装依赖'),
+    ) +
     `<div class="grid runtimes"><div class="panel row">${fileLabel('js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
-    <section class="panel">${toolbar(`<select aria-label="运行环境" id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
+    ${cfg.system_packages.length ? panel('系统库', `<div class="row libraries">${cfg.system_packages.map((name) => `<code class="badge ${packages.missing.includes(name) ? 'failure' : 'success'}">${html(name)}${packages.missing.includes(name) ? ' · 待安装' : ''}</code>`).join('')}</div>`, btn('libraries', '管理')) : ''}
+    <section class="panel">${toolbar(`<select aria-label="运行环境"  id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
   )
 }
 function settings() {
@@ -411,7 +388,7 @@ function settings() {
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
-  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、标签和通知配置。机密及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
+  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、系统库清单和通知配置。机密及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
   ${panel('关于 SDeck', `<div class="body"><p>基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> 重构</p><small>Copyright 2025 engigu · Apache License 2.0</small><a href="https://github.com/dream10201/sdeck">查看项目 →</a></div>`)}
   </div>`
   )
@@ -437,27 +414,69 @@ function fileTree() {
       })
       .join('') || '<p>暂无文件</p>'
 }
+const tokens = {
+  python:
+    /(#.*)|("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|match|case|nonlocal|not|or|pass|raise|return|try|while|with|yield)\b)|(\b(?:True|False|None|\d+(?:\.\d+)?)\b)|(\b[a-zA-Z_]\w*(?=\s*\())/g,
+  node: /(\/\/.*|\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`)|(\b(?:as|async|await|break|case|catch|class|const|continue|default|delete|do|else|export|extends|finally|for|from|function|if|import|in|instanceof|let|new|of|return|static|switch|this|throw|try|typeof|var|while|yield)\b)|(\b(?:true|false|null|undefined|\d+(?:\.\d+)?)\b)|(\b[a-zA-Z_]\w*(?=\s*\())/g,
+}
+function highlight(text, pattern) {
+  let result = '',
+    start = 0
+  for (const m of text.matchAll(pattern)) {
+    const kind = m[1] ? 'comment' : m[2] ? 'string' : m[3] ? 'keyword' : m[4] ? 'literal' : 'function'
+    result += html(text.slice(start, m.index)) + `<span class="syntax-${kind}">${html(m[0])}</span>`
+    start = m.index + m[0].length
+  }
+  return result + html(text.slice(start)) + '\n'
+}
 function showFile() {
   const { path, text } = editor
   $('#codePane').innerHTML =
-    `<div class="tools"><b>${html(path)}</b><small id="dirty"></small><span class="spacer"></span>${/\.(py|js|mjs|cjs)$/.test(path) ? btn('schedule', '新建脚本任务', path) : ''}${btn('saveFile', '保存', '', 'primary')}</div><div class="code"><pre id="lines" aria-hidden="true"></pre><textarea id="source" autocapitalize="off" spellcheck="false" wrap="off" aria-label="编辑脚本"></textarea></div><div class="foot"><small id="pos"></small><small>UTF-8 · Ctrl / ⌘ + S</small></div>`
+    `<div class="tools"><b>${html(path)}</b><small id="dirty"></small><span class="spacer"></span>${/\.(py|js|mjs|cjs)$/.test(path) ? btn('schedule', '新建脚本任务', path) : ''}${btn('saveFile', '保存', '', 'primary')}</div><div class="code"><pre id="lines" aria-hidden="true"></pre><div class="source"><pre id="highlight" aria-hidden="true"></pre><textarea id="source" autocapitalize="off" spellcheck="false" wrap="off" aria-label="编辑脚本"></textarea></div></div><div class="foot"><small id="pos"></small><small>UTF-8 · Ctrl / ⌘ + S</small></div>`
   const input = $('#source'),
-    numbers = $('#lines')
+    numbers = $('#lines'),
+    code = $('#highlight')
   input.value = text
-  let count = 0
-  const update = () => {
-    const lines = input.value.split('\n').length
-    if (count !== lines) {
-      numbers.textContent = Array.from({ length: lines }, (_, i) => i + 1).join('\n')
-      count = lines
-    }
-    dirty = input.value !== editor.text
-    $('#dirty').textContent = dirty ? '未保存' : ''
+  const lineHeight = parseFloat(getComputedStyle(input).lineHeight)
+  let lines = [],
+    firstLine = -1,
+    frame
+  const position = () => {
     const before = input.value.slice(0, input.selectionStart)
     $('#pos').textContent = `行 ${before.split('\n').length} · 列 ${before.length - before.lastIndexOf('\n')}`
   }
-  input.oninput = input.onkeyup = input.onclick = update
-  input.onscroll = () => (numbers.scrollTop = input.scrollTop)
+  const paint = () => {
+    if (!input.isConnected) return
+    numbers.scrollTop = input.scrollTop
+    const block = Math.max(100, Math.ceil(input.clientHeight / lineHeight))
+    const start = Math.max(0, Math.floor(input.scrollTop / lineHeight / block) - 1) * block
+    code.style.transform = `translate(${-input.scrollLeft}px, ${start * lineHeight - input.scrollTop}px)`
+    if (firstLine === start) return
+    firstLine = start
+    const pattern = editor.path.endsWith('.py')
+      ? tokens.python
+      : /\.(js|mjs|cjs)$/.test(editor.path)
+        ? tokens.node
+        : null
+    input.classList.toggle('colored', !!pattern)
+    code.innerHTML = pattern ? highlight(lines.slice(start, start + block * 3).join('\n'), pattern) : ''
+  }
+  const update = () => {
+    const previous = lines.length
+    lines = input.value.split('\n')
+    firstLine = -1
+    if (previous !== lines.length) {
+      numbers.textContent = lines.map((_, i) => i + 1).join('\n')
+    }
+    dirty = input.value !== editor.text
+    $('#dirty').textContent = dirty ? '未保存' : ''
+    position()
+    cancelAnimationFrame(frame)
+    frame = requestAnimationFrame(paint)
+  }
+  input.oninput = update
+  input.onkeyup = input.onclick = position
+  input.onscroll = paint
   input.onkeydown = (e) => {
     if (e.key === 'Tab' && !e.shiftKey && !e.ctrlKey) {
       e.preventDefault()
@@ -495,18 +514,10 @@ async function openFile(path) {
 const types = {
   webhook: 'Webhook',
   wecom: '企业微信',
-  feishu: '飞书',
-  dingtalk: '钉钉',
-  telegram: 'Telegram',
-  bark: 'Bark',
-  gotify: 'Gotify',
-  ntfy: 'ntfy',
-  serverchan: 'Server 酱',
-  pushplus: 'PushPlus',
 }
 const triggers = { failure: '执行异常', success: '执行成功', all: '每次执行' }
 function keyOf(v) {
-  return v.id ?? v.name ?? v
+  return v.id ?? v.name
 }
 async function persist(config, revision = state.revision) {
   await api('config', { config, revision })
@@ -520,9 +531,6 @@ function setItem(section, key, item) {
   const index = list.findIndex((v) => keyOf(v) === key)
   if (index < 0) list.push(item)
   else list[index] = item
-  if (section === 'tags' && key) {
-    for (const v of [...next.variables, ...next.tasks]) v.tags = v.tags.map((s) => (s === key ? item : s))
-  }
   return persist(next, formRevision)
 }
 async function taskModal(key, copy = false, path = '') {
@@ -540,9 +548,7 @@ async function taskModal(key, copy = false, path = '') {
     name: '',
     path: path || scripts[0],
     enabled: true,
-    all_vars: false,
-    tags: [],
-    vars: [],
+    vars: null,
     args: [],
     cron: '0 9 * * *',
     interval: 30,
@@ -568,18 +574,22 @@ async function taskModal(key, copy = false, path = '') {
     ${select('脚本文件', 'path', scripts, t.path, 'required')}
     <div class="pair">${select('触发方式', 'mode', { cron: 'Cron 定时', manual: '仅手动', startup: '服务启动时' }, mode)}${num('超时秒数 · 0 不限制', 'timeout', t)}</div>
     <div class="pair" id="plan">${field('Cron · 5 或 6 段', 'cron', mode === 'cron' ? t.cron : '0 9 * * *') + select('快捷填入', 'preset', presets, '')}</div>
-    ${field('备注', 'note', t.note)}${many('标签', 'tags', cfg.tags, t.tags)}
+    ${field('备注', 'note', t.note)}
     <div class="row">${check('启用', 'enabled', t.enabled) + check('置顶', 'pinned', t.pinned) + check('允许并行', 'parallel', t.parallel)}</div>
     <details><summary>参数与环境变量</summary><div class="stack">
     <label>脚本参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作目录', 'cwd', t.cwd, 'placeholder="默认使用脚本根目录"')}
-    ${check('注入全部启用的变量与机密', 'all_vars', t.all_vars)}
-    ${many(
-      '指定变量与机密',
-      'vars',
-      cfg.variables.map((v) => v.name),
-      t.vars,
-    )}</div></details>
+    ${
+      t.vars === null
+        ? '<small>自动注入全部已启用的变量和机密。</small>'
+        : check('沿用此任务原有的变量范围', 'limited', true) +
+          many(
+            '指定变量与机密',
+            'vars',
+            cfg.variables.map((v) => v.name),
+            t.vars,
+          )
+    }</div></details>
     <details><summary>重试与执行策略</summary><div class="stack">
     <div class="pair">${num('重试次数', 'retries', t) + num('重试间隔（秒）', 'interval', t) + num('随机延迟上限（秒）', 'jitter', t) + num('保留记录 · 0 使用全局上限', 'keep', t)}
     ${select('前置脚本', 'before', optional, t.before) + select('后置脚本', 'after', optional, t.after)}</div></div></details>`,
@@ -589,16 +599,20 @@ async function taskModal(key, copy = false, path = '') {
         id: copy ? uid() : t.id,
         cron: v.mode === 'manual' ? '' : v.mode === 'startup' ? '@startup' : v.cron.trim(),
         args: v.args ? v.args.split(/\r?\n/) : [],
-        tags: fd.getAll('tags'),
-        vars: fd.getAll('vars'),
+        vars: fd.has('limited') ? fd.getAll('vars') : null,
       }
       for (const k of ['path', 'name', 'note', 'cwd', 'before', 'after']) task[k] = v[k].trim()
       for (const k of ['retries', 'timeout', 'interval', 'keep', 'jitter']) task[k] = Number(v[k])
-      for (const k of ['enabled', 'parallel', 'pinned', 'all_vars']) task[k] = fd.has(k)
+      for (const k of ['enabled', 'parallel', 'pinned']) task[k] = fd.has(k)
       await setItem('tasks', copy ? '' : key, task)
     },
   )
   const f = form.elements
+  if (f.limited)
+    f.limited.onchange = () => {
+      const scope = $('fieldset', form)
+      if (scope) scope.hidden = !f.limited.checked
+    }
   f.mode.onchange = () => {
     f.cron.required = f.mode.value === 'cron'
     $('#plan').hidden = !f.cron.required
@@ -613,26 +627,20 @@ function resourceModal(key) {
   const item = cfg[section].find((v) => keyOf(v) === key)
   const action = item ? '编辑' : '新建'
   if (section === 'variables') {
-    const v = item || { tags: [], enabled: true }
+    const v = item || { enabled: true }
     modal(
       action + '变量',
       field('名称', 'name', v.name, 'required pattern="[A-Za-z_][A-Za-z0-9_]*" ' + (item ? 'readonly' : '')) +
         `<label>值${v.secret ? ' · 留空保持原机密' : ''}<textarea rows="4" name="value" spellcheck="false">${html(v.value)}</textarea></label>` +
         field('备注', 'note', v.note) +
-        many('标签', 'tags', cfg.tags, v.tags) +
         `<div class="row">${check('作为机密保存', 'secret', v.secret) + check('启用', 'enabled', v.enabled)}</div>`,
       (data, fd) =>
         setItem(section, key, {
           ...data,
           secret: fd.has('secret'),
           enabled: fd.has('enabled'),
-          tags: fd.getAll('tags'),
           value: v.secret && fd.has('secret') && !data.value ? null : data.value,
         }),
-    )
-  } else if (section === 'tags') {
-    modal(action + '标签', field('名称', 'name', item, 'required autofocus'), (v) =>
-      setItem(section, key, v.name.trim()),
     )
   } else if (section === 'channels') {
     const c = item || {
@@ -654,7 +662,6 @@ function resourceModal(key) {
           item ? 'autocomplete="off"' : 'required autocomplete="off"',
           'password',
         ) +
-        field('Telegram Chat ID', 'target', c.target) +
         select('触发条件', 'trigger', triggers, c.trigger) +
         field('日志需包含', 'filter', c.filter, 'placeholder="留空不过滤"') +
         `<label>通知模板<textarea rows="4" name="template" required>${html(c.template)}</textarea></label>` +
@@ -669,9 +676,6 @@ function resourceModal(key) {
           enabled: fd.has('enabled'),
         }),
     )
-    form.elements.kind.onchange = () =>
-      (form.elements.target.parentElement.hidden = form.elements.kind.value !== 'telegram')
-    form.elements.kind.onchange()
   }
 }
 function newFile(prefix = '', dir = false) {
@@ -714,6 +718,32 @@ async function manage(action, runtime, items) {
   packages = null
   await render()
   toast('依赖已更新')
+}
+function systemLibraries() {
+  modal(
+    '系统库',
+    `<label>Debian 包名 · 每行一个<textarea name="libraries" rows="7" spellcheck="false" placeholder="libgl1&#10;libglib2.0-0t64">${html(cfg.system_packages.join('\n'))}</textarea></label>
+    <small>使用 APT 安装到容器系统，需要 root 和可写的根文件系统。启动时自动补装缺失的包。移出清单不会卸载已安装的包。</small>`,
+    async (v) => {
+      const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
+      if (system_packages.join('\n') !== cfg.system_packages.join('\n')) {
+        await persist({ ...cfg, system_packages }, formRevision)
+        formRevision = state.revision
+      }
+      if (!system_packages.length) return
+      const button = $('[type=submit]', form)
+      button.textContent = '正在安装…'
+      try {
+        await api('packages/system', {})
+        toast('系统库已就绪')
+      } finally {
+        button.textContent = '保存并安装'
+        packages = null
+        if (page === 'packages') await render()
+      }
+    },
+    '保存并安装',
+  )
 }
 function install() {
   modal(
@@ -774,8 +804,7 @@ async function remove(keys) {
   const next = structuredClone(cfg)
   const keep = (v) => !keys.includes(keyOf(v))
   next[page] = next[page].filter(keep)
-  if (page === 'tags') for (const r of [...next.tasks, ...next.variables]) r.tags = r.tags.filter(keep)
-  if (page === 'variables') for (const t of next.tasks) t.vars = t.vars.filter(keep)
+  if (page === 'variables') for (const t of next.tasks) if (t.vars) t.vars = t.vars.filter(keep)
   if (page === 'tasks')
     for (const c of next.channels) {
       const was = c.tasks.length
@@ -842,6 +871,8 @@ async function action(act, id) {
       }
       if (page === 'packages') return install()
       return resourceModal()
+    case 'libraries':
+      return systemLibraries()
     case 'edit':
       return resourceModal(id)
     case 'delete':
@@ -867,9 +898,6 @@ async function action(act, id) {
       return taskModal('', false, id)
     case 'logs':
       return navigate('history', id)
-    case 'tagTasks':
-    case 'tagVars':
-      return navigate(act === 'tagTasks' ? 'tasks' : 'variables', '', id)
     case 'run':
       return showLog((await api('run/' + id, {})).id)
     case 'output':
@@ -902,6 +930,7 @@ async function action(act, id) {
         if (editor && (editor.path === id || editor.path.startsWith(id + '/'))) {
           editor.path = v.path + editor.path.slice(id.length)
           $('.tools b').textContent = editor.path
+          $('#source').oninput()
           const schedule = $('[data-act=schedule]')
           if (schedule) schedule.dataset.id = editor.path
         }
@@ -1004,6 +1033,7 @@ async function refresh(force = false) {
   const result = await api('state')
   if (token !== requestId) return
   const updated = result.revision !== state?.revision
+  if (updated) packages = null
   if (!fmt || state?.timezone !== result.timezone || state?.zone !== result.zone) {
     let timeZone = result.timezone
     try {
@@ -1036,7 +1066,7 @@ async function refresh(force = false) {
   }
   if (force || updated || ['home', 'history', 'messages', 'tasks'].includes(page)) await render()
 }
-function navigate(target, task = '', selected = '') {
+function navigate(target, task = '') {
   if (page === 'files' && !discard()) {
     history.replaceState(null, '', '#files')
     return
@@ -1047,7 +1077,6 @@ function navigate(target, task = '', selected = '') {
   if (route() !== target) history.pushState(null, '', '#' + target)
   historyTask = task
   query = filter = ''
-  tag = selected
   offset = 0
   selection.clear()
   document.body.classList.remove('open')
@@ -1072,7 +1101,6 @@ document.addEventListener('input', (e) => {
 main.onchange = (e) => {
   const el = e.target
   if (el.id === 'filter') filter = el.value
-  else if (el.id === 'tag') tag = el.value
   else if (el.name === 'historyTask') historyTask = el.value
   else if (el.id === 'pickAll' || el.classList.contains('pick')) {
     const boxes = el.id === 'pickAll' ? $$('.pick') : [el]

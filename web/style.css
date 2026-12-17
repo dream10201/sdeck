@@ -707,7 +707,6 @@ td .name {
 .upcoming:hover {
   color: var(--blue);
 }
-.tag,
 .badge {
   display: inline-block;
   white-space: nowrap;
@@ -718,14 +717,8 @@ td .name {
   border-radius: 20px;
   font-weight: 550;
 }
-.tag {
-  border-radius: 5px;
-  margin: 2px 4px;
-  padding: 2px 7px;
-  background: var(--tint);
-  color: var(--blue);
-  white-space: normal;
-  overflow-wrap: anywhere;
+.libraries {
+  padding: 16px 20px;
 }
 .badge.running {
   color: var(--blue);
@@ -992,18 +985,66 @@ summary {
 .code textarea {
   margin: 0;
   padding: 16px;
-  font: 14px/1.7 var(--mono);
+  font: 14px/24px var(--mono);
   border-radius: 0;
   border: 0;
   tab-size: 4;
+  font-variant-ligatures: none;
+  white-space: pre;
 }
-.code pre {
+#lines {
   overflow: hidden;
   text-align: right;
   background: var(--soft);
   color: var(--muted);
   user-select: none;
   flex: none;
+}
+.source {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  overflow: hidden;
+}
+#highlight,
+.source textarea {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+#highlight {
+  overflow: visible;
+  user-select: none;
+  pointer-events: none;
+}
+.syntax-comment {
+  color: var(--muted);
+}
+.syntax-string {
+  color: var(--good);
+}
+.syntax-literal {
+  color: var(--red);
+}
+.syntax-keyword {
+  color: var(--blue);
+}
+.syntax-function {
+  color: #8841c2;
+}
+:root[data-theme='dark'] .syntax-function {
+  color: #d9acff;
+}
+@media (forced-colors: none) {
+  .source textarea.colored {
+    color: transparent;
+    caret-color: var(--ink);
+    background: transparent;
+  }
+  .source textarea.colored::selection {
+    background: #5688ff50;
+  }
 }
 .code textarea {
   resize: none;
@@ -1179,7 +1220,7 @@ summary {
     min-height: 420px;
     height: 65dvh;
   }
-  .code pre {
+  #lines {
     padding-inline: 9px;
   }
   .pair {

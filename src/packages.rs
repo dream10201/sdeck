@@ -3,8 +3,135 @@ use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::process::Command;
+
+pub fn validate_system(names: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    ensure!(names.len() <= 100, "最多配置 100 个系统包");
+    for name in names {
+        ensure!(
+            (2..=128).contains(&name.len())
+                && name.as_bytes()[0].is_ascii_alphanumeric()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+                && seen.insert(name),
+            "Debian 包名无效或重复：{name}"
+        );
+    }
+    Ok(())
+}
+
+async fn missing_system(names: &[String]) -> Result<Vec<String>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let result = Command::new("/usr/bin/dpkg-query")
+        .env_clear()
+        .current_dir("/")
+        .args(["-W", "-f=${Package}\t${db:Status-Status}\n", "--"])
+        .args(names)
+        .output()
+        .await
+        .context("无法读取 Debian 软件包状态")?;
+    ensure!(
+        matches!(result.status.code(), Some(0 | 1)),
+        "读取 Debian 软件包状态失败"
+    );
+    let output = String::from_utf8(result.stdout)?;
+    let installed: HashSet<_> = output
+        .lines()
+        .filter_map(|line| line.strip_suffix("\tinstalled"))
+        .collect();
+    Ok(names
+        .iter()
+        .filter(|name| !installed.contains(name.as_str()))
+        .cloned()
+        .collect())
+}
+
+async fn apt(args: &[&str], names: &[String]) -> Result<()> {
+    let result = Command::new("/usr/bin/apt-get")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .current_dir("/")
+        .args([
+            "-qq",
+            "-o",
+            "Acquire::Retries=1",
+            "-o",
+            "Acquire::Languages=none",
+            "-o",
+            "DPkg::Lock::Timeout=30",
+        ])
+        .args(args)
+        .args(names.iter().map(|name| format!("?exact-name({name})")))
+        .output()
+        .await
+        .context("无法启动 APT")?;
+    let err = String::from_utf8_lossy(&result.stderr);
+    ensure!(
+        result.status.success(),
+        "APT 执行失败 {}",
+        &err[err.ceil_char_boundary(err.len().saturating_sub(1500))..]
+    );
+    Ok(())
+}
+
+pub async fn install_system(app: &App) -> Result<()> {
+    let _guard = app.installing.try_lock().context("正在处理其他依赖")?;
+    let names = app.db.lock().unwrap().config.system_packages.clone();
+    let missing = missing_system(&names).await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "安装系统库需要以 root 运行容器"
+    );
+    apt(&["update", "--error-on=any"], &[]).await?;
+    apt(
+        &[
+            "install",
+            "-y",
+            "--no-install-recommends",
+            "--no-remove",
+            "--",
+        ],
+        &missing,
+    )
+    .await?;
+    let remaining = missing_system(&missing).await?;
+    ensure!(
+        remaining.is_empty(),
+        "未安装的系统包：{}",
+        remaining.join(", ")
+    );
+    Ok(())
+}
+
+pub async fn apply_system(State(app): State<App>) -> Api<StatusCode> {
+    tokio::spawn(async move { install_system(&app).await })
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn venv() -> String {
+    if let Ok(version) = std::env::var("PYTHON_VERSION")
+        && let Some((minor, _)) = version.rsplit_once('.')
+        && minor.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return format!("venv-{minor}");
+    }
+    "venv".into()
+}
+
+pub fn python() -> String {
+    format!("{}/bin/python", venv())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,9 +228,12 @@ async fn invoke(dir: &Path, program: &str, args: &[&str], packages: &[String]) -
 
 pub async fn list(State(app): State<App>) -> Api {
     let data = &app.data;
-    let (node, python) = tokio::try_join!(
+    let names = app.db.lock().unwrap().config.system_packages.clone();
+    let executable = python();
+    let (node, python, missing) = tokio::try_join!(
         invoke(data, "node", &["--version"], &[]),
-        invoke(data, "python3", &["--version"], &[])
+        invoke(data, "python3", &["--version"], &[]),
+        missing_system(&names)
     )?;
     let mut items = Vec::new();
     if data.join("node_modules").is_dir() {
@@ -116,11 +246,11 @@ pub async fn list(State(app): State<App>) -> Api {
             }
         }
     }
-    if data.join("venv/bin/python").is_file() {
+    if data.join(&executable).is_file() {
         let deps: Vec<Value> = serde_json::from_str(
             &invoke(
                 data,
-                "venv/bin/python",
+                &executable,
                 &["-m", "pip", "list", "--format=json"],
                 &[],
             )
@@ -133,7 +263,9 @@ pub async fn list(State(app): State<App>) -> Api {
             }
         }
     }
-    Ok(Json(json!({"node":node,"python":python,"items":items})))
+    Ok(Json(
+        json!({"node":node,"python":python,"items":items, "missing":missing}),
+    ))
 }
 
 pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<StatusCode> {
@@ -145,15 +277,16 @@ pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<Stat
     let data = &app.data;
     match req.runtime {
         Runtime::Python => {
-            if !data.join("venv/bin/pip").is_file() {
-                invoke(data, "python3", &["-m", "venv", "venv"], &[]).await?;
+            let dir = venv();
+            if !data.join(&dir).join("bin/pip").is_file() {
+                invoke(data, "python3", &["-m", "venv", &dir], &[]).await?;
             }
             let args: &[&str] = match req.action {
                 Action::Install => &["-m", "pip", "install", "--upgrade"],
                 Action::Reinstall => &["-m", "pip", "install", "--force-reinstall"],
                 Action::Remove => &["-m", "pip", "uninstall", "-y"],
             };
-            invoke(data, "venv/bin/python", args, &packages).await?;
+            invoke(data, &python(), args, &packages).await?;
         }
         Runtime::Node => {
             let args: &[&str] = match req.action {
@@ -169,6 +302,34 @@ pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<Stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_packages_accept_only_distinct_debian_names() {
+        validate_system(&["libstdc++6".into(), "libglib2.0-0t64".into()]).unwrap();
+        for invalid in [
+            "--help",
+            "./test.deb",
+            "lib|id",
+            "Lib",
+            "lib=*",
+            "x)",
+            "pkg:amd64",
+            "",
+        ] {
+            assert!(validate_system(&[invalid.into()]).is_err());
+        }
+        assert!(validate_system(&["libc6".into(), "libc6".into()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn installed_packages_are_not_reinstalled() {
+        if Path::new("/usr/bin/dpkg-query").exists() {
+            let missing = missing_system(&["dpkg".into(), "sdeck-package-does-not-exist".into()])
+                .await
+                .unwrap();
+            assert_eq!(missing, ["sdeck-package-does-not-exist"]);
+        }
+    }
 
     #[test]
     fn allow_packages_only() {
