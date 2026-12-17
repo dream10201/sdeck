@@ -323,6 +323,13 @@ function tasks() {
 function variableTags() {
   return [...new Set(cfg.variables.flatMap((v) => v.tags))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
 }
+function variableLabels() {
+  const names = new Map()
+  for (const [name, rows] of Map.groupBy(cfg.variables, (v) => v.name)) {
+    rows.forEach((v, i) => names.set(v, rows.length > 1 ? `${name} #${i + 1}` : name))
+  }
+  return names
+}
 function tagSelect(id, current = '', tags = variableTags()) {
   return `<select id="${id}" aria-label="按标签筛选"><option value="">全部标签</option>${options(tags, current)}</select>`
 }
@@ -351,6 +358,7 @@ function editTags() {
 }
 function resources() {
   const env = page === 'variables'
+  const names = env && variableLabels()
   const label = env ? '变量' : '通知渠道'
   const tags = env ? variableTags() : []
   const tagged = tags.length > 0
@@ -360,11 +368,11 @@ function resources() {
   )
   const head = env ? ['变量名称', '标签', '状态', '操作'] : ['渠道名称', '服务', '触发条件', '状态', '操作']
   const rows = slice(list).map((v) => {
-    const key = v.id || v.name,
+    const key = keyOf(v),
       enabled = v.enabled ? '<span class="badge success">已启用</span>' : '<small>已停用</small>'
     return env
       ? [
-          `<b>${html(v.name)}</b><small>${html(v.note)}</small>`,
+          `<b>${html(names.get(v))}</b><small>${html(v.note)}</small>`,
           showTags(v.tags) || '<small>—</small>',
           enabled,
           tools(key),
@@ -380,7 +388,9 @@ function resources() {
   return (
     title(
       labels[page],
-      env ? '变量值加密保存，只有已授权的任务能读取启用的变量。' : '按执行结果和日志内容推送消息。',
+      env
+        ? '变量值加密保存。同名变量按列表顺序用 & 连接，仅包含任务已选且启用的项。'
+        : '按执行结果和日志内容推送消息。',
       (tagged ? btn('editTags', '管理标签') : '') + add('新建' + label),
     ) +
     `<section class="panel">${toolbar(tagged ? tagSelect('filter', filter, tags) : '', env ? '搜索名称、备注或标签…' : '搜索渠道名称…') + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
@@ -607,11 +617,12 @@ function setItem(section, key, item) {
 }
 function variablePicker(selected) {
   if (!cfg.variables.length) return '<small>暂无环境变量。任务默认不注入任何面板变量。</small>'
+  const names = variableLabels()
   return `<div class="vars">
     <div class="row"><input type="search" id="varSearch" aria-label="搜索变量" placeholder="搜索变量名、备注…">${tagSelect('varTag')}</div>
     <div class="row"><button type="button" id="pickVars">全选筛选结果</button><button type="button" id="clearVars">取消筛选结果</button><small id="varStats" aria-live="polite"></small></div>
-    <div class="varList">${cfg.variables.map((v) => `<label><input type="checkbox" name="vars" value="${html(v.name)}" ${selected.includes(v.name) ? 'checked' : ''}><span><b>${html(v.name)}</b>${v.enabled ? '' : ' · 已停用'}<small>${html(v.note)}</small></span><span>${showTags(v.tags)}</span></label>`).join('')}<p hidden>没有匹配的变量</p></div>
-    <small>仅保存勾选的变量，新增同标签变量不会自动授权。停用的变量不会注入。</small></div>`
+    <div class="varList">${cfg.variables.map((v) => `<label><input type="checkbox" name="vars" value="${html(keyOf(v))}" ${selected.includes(keyOf(v)) ? 'checked' : ''}><span><b>${html(names.get(v))}</b>${v.enabled ? '' : ' · 已停用'}<small>${html(v.note)}</small></span><span>${showTags(v.tags)}</span></label>`).join('')}<p hidden>没有匹配的变量</p></div>
+    <small>只注入勾选且启用的项。同名值按列表顺序用 &amp; 连接，新增同名或同标签项不会自动授权。</small></div>`
 }
 function bindVariables() {
   const search = $('#varSearch')
@@ -747,9 +758,9 @@ function resourceModal(key) {
   const item = cfg[section].find((v) => keyOf(v) === key)
   const action = item ? '编辑' : '新建'
   if (section === 'variables') {
-    const v = item || { enabled: true, tags: [] }
+    const v = item || { id: uid(), enabled: true, tags: [] }
     modal(
-      action + '变量',
+      item ? '编辑变量 · ' + variableLabels().get(item) : '新建变量',
       field('名称', 'name', v.name, 'required pattern="[A-Za-z_][A-Za-z0-9_]*" ' + (item ? 'readonly' : '')) +
         `<label>变量值${item ? ' · 留空保持原值' : ''}<textarea rows="3" name="value" spellcheck="false" autocomplete="off" ${item ? '' : 'required'}></textarea></label>` +
         field('标签 · 用逗号分隔', 'labels', v.tags.join(', '), 'placeholder="例如：日报，财务"') +
@@ -760,6 +771,7 @@ function resourceModal(key) {
         check('启用', 'enabled', v.enabled),
       (data, fd) =>
         setItem(section, key, {
+          id: v.id,
           name: data.name,
           note: data.note,
           enabled: fd.has('enabled'),
@@ -943,7 +955,7 @@ async function remove(keys) {
   const next = structuredClone(cfg)
   const keep = (v) => !keys.includes(keyOf(v))
   next[page] = next[page].filter(keep)
-  if (page === 'variables') for (const t of next.tasks) t.vars = t.vars.filter(keep)
+  if (page === 'variables') for (const t of next.tasks) t.vars = t.vars.filter((id) => !keys.includes(id))
   if (page === 'tasks')
     for (const c of next.channels) {
       const was = c.tasks.length

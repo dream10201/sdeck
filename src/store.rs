@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -53,19 +53,40 @@ pub struct Task {
 
 impl Task {
     pub fn allows(&self, var: &Variable) -> bool {
-        var.enabled && self.vars.contains(&var.name)
+        var.enabled && self.vars.contains(var.key())
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Variable {
+    pub id: Option<String>,
     pub name: String,
     pub value: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub enabled: bool,
     pub note: String,
+}
+
+impl Variable {
+    fn key(&self) -> &String {
+        self.id.as_ref().unwrap_or(&self.name)
+    }
+
+    fn binding(&self) -> String {
+        match &self.id {
+            Some(id) => format!("var:{id}:{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+
+    fn decrypt(&self, cipher: &Cipher) -> Result<String> {
+        cipher.open(
+            &self.binding(),
+            self.value.as_deref().context("变量值缺失")?,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -143,14 +164,16 @@ impl Config {
         );
         ensure!(
             unique(self.tasks.iter().map(|t| t.id.as_str()))
-                && unique(self.variables.iter().map(|v| v.name.as_str()))
                 && unique(self.channels.iter().map(|c| c.id.as_str())),
             "名称或 ID 重复、为空或过长"
         );
         packages::validate_system(&self.system_packages)?;
+        let mut variable_ids = HashSet::new();
         for v in &self.variables {
             ensure!(
-                identifier(&v.name)
+                identifier(v.key())
+                    && variable_ids.insert(v.key())
+                    && identifier(&v.name)
                     && !v.name.contains('-')
                     && !v.name.starts_with(|c: char| c.is_ascii_digit())
                     && v.tags.len() <= 64
@@ -161,7 +184,7 @@ impl Config {
                     && v.value
                         .as_ref()
                         .is_some_and(|v| !v.contains('\0') && v.len() <= 90000),
-                "变量 {} 无效",
+                "变量 {} 无效或 ID 重复",
                 v.name
             );
         }
@@ -180,9 +203,7 @@ impl Config {
                     && t.keep <= 100000
                     && t.args.iter().all(|a| !a.contains('\0'))
                     && unique(t.vars.iter().map(String::as_str))
-                    && t.vars
-                        .iter()
-                        .all(|s| self.variables.iter().any(|v| &v.name == s)),
+                    && t.vars.iter().all(|id| variable_ids.contains(id)),
                 "任务 {} 配置无效",
                 t.name
             );
@@ -280,6 +301,24 @@ impl Cipher {
 const HISTORY_BYTES: i64 = 24 * 1024 * 1024;
 
 impl Store {
+    pub fn environment(&self, task: &Task) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+        let mut env = BTreeMap::<String, String>::new();
+        let mut masks = Vec::new();
+        for var in self.config.variables.iter().filter(|var| task.allows(var)) {
+            let value = var.decrypt(&self.key)?;
+            let joined = env.entry(var.name.clone()).or_default();
+            if !joined.is_empty() {
+                joined.push('&');
+            }
+            joined.push_str(&value);
+            masks.push(value);
+        }
+        masks.extend(env.values().filter(|value| value.contains('&')).cloned());
+        masks.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        masks.dedup();
+        Ok((env, masks))
+    }
+
     pub fn open(data: &Path, logs: &Path) -> Result<Self> {
         let path = data.join("sdeck.db");
         let sql = Connection::open(&path)?;
@@ -341,7 +380,7 @@ impl Store {
     pub fn check(&self, cfg: &Config) -> Result<()> {
         cfg.validate()?;
         for v in &cfg.variables {
-            self.key.open(&v.name, v.value.as_deref().unwrap())?;
+            v.decrypt(&self.key)?;
         }
         for c in &cfg.channels {
             auth::endpoint(
@@ -373,12 +412,12 @@ impl Store {
         ensure!(revision == self.revision, "配置已更新，请刷新后再试");
         for v in &mut cfg.variables {
             v.value = match &v.value {
-                Some(s) => Some(self.key.seal(&v.name, s)?),
+                Some(s) => Some(self.key.seal(&v.binding(), s)?),
                 None => self
                     .config
                     .variables
                     .iter()
-                    .find(|x| x.name == v.name)
+                    .find(|x| x.id == v.id && x.name == v.name)
                     .and_then(|x| x.value.clone()),
             };
         }
@@ -610,6 +649,7 @@ mod tests {
         cfg.tasks.push(task);
         for name in ["ONE", "TWO"] {
             cfg.variables.push(Variable {
+                id: None,
                 name: name.into(),
                 tags: vec!["daily".into()],
                 value: Some("test".into()),
@@ -693,6 +733,64 @@ mod tests {
     }
 
     #[test]
+    fn same_name_variables_join_only_authorized_rows_in_list_order() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir(&dir)?;
+        let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
+        let mut task: Task = serde_json::from_value(json!({
+            "id":"t","name":"job","command":"true","cron":"","enabled":true,
+            "parallel":false,"pinned":false,"note":"","timeout":0,"retries":0,"interval":0,
+            "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0,
+            "vars":["third","off","second","first"]
+        }))?;
+        let mut cfg = Config::default();
+        for (id, value) in [
+            ("first", "A"),
+            ("other", "private"),
+            ("off", "disabled"),
+            ("second", "B"),
+            ("third", "A"),
+        ] {
+            cfg.variables.push(Variable {
+                id: Some(id.into()),
+                name: "TOKEN".into(),
+                value: Some(value.into()),
+                enabled: id != "off",
+                tags: vec![],
+                note: String::new(),
+            });
+        }
+        cfg.tasks.push(task.clone());
+        db.update(cfg, db.revision)?;
+        let (env, masks) = db.environment(&task)?;
+        assert_eq!(env.len(), 1);
+        assert_eq!(env["TOKEN"], "A&B&A");
+        assert_eq!(masks, ["A&B&A", "A", "B"]);
+
+        let mut edit = db.config.clone();
+        for v in &mut edit.variables {
+            v.value = None;
+        }
+        edit.variables[3].value = Some("C".into());
+        db.update(edit, db.revision)?;
+        assert_eq!(db.environment(&task)?.0["TOKEN"], "A&C&A");
+        task.vars = vec!["second".into()];
+        assert_eq!(db.environment(&task)?.0["TOKEN"], "C");
+        task.vars = vec!["off".into()];
+        assert!(db.environment(&task)?.0.is_empty());
+
+        let mut bad = db.config.clone();
+        bad.variables[1].value = bad.variables[0].value.clone();
+        assert!(db.check(&bad).is_err());
+        bad.variables[1].id = bad.variables[0].id.clone();
+        assert!(bad.validate().is_err());
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn variable_values_remain_encrypted_on_tag_changes() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
@@ -701,6 +799,7 @@ mod tests {
         let mut config = Config::default();
         let value = "test-token-value";
         config.variables.push(Variable {
+            id: None,
             name: "TOKEN".into(),
             value: Some(value.into()),
             note: String::new(),

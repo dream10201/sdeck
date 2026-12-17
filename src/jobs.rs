@@ -17,6 +17,7 @@ use croner::{
 use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     io::{Read, Write},
     path::{Path as FilePath, PathBuf},
@@ -125,7 +126,7 @@ impl Job {
 struct Execution {
     task: Task,
     root: PathBuf,
-    env: Vec<(String, String)>,
+    env: BTreeMap<String, String>,
     masks: Vec<String>,
     output: Buffer,
     progress: watch::Sender<bool>,
@@ -142,15 +143,7 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
             let busy:bool=db.sql.query_row("SELECT EXISTS(SELECT 1 FROM logs.runs WHERE task=? AND status='running')",[&id],|r|r.get(0))?;
             ensure!(!busy,"{} 正在执行",task.name);
         }
-        let mut env=vec![];
-        let mut masks=vec![];
-        for v in db.config.variables.iter().filter(|v|task.allows(v)){
-            let value=db.key.open(&v.name,v.value.as_deref().context("变量值缺失")?)?;
-            masks.push(value.clone());
-            env.push((v.name.clone(),value));
-        }
-        masks.sort_unstable_by(|a,b|b.len().cmp(&a.len()).then(a.cmp(b)));
-        masks.dedup();
+        let (env,masks)=db.environment(&task)?;
         let mut jobs=handle.jobs.lock().unwrap();
         ensure!(jobs.len()<16,"已有 16 个任务运行中");
         db.sql.execute("INSERT INTO logs.runs(task,name,started,duration,status,source) VALUES(?,?,unixepoch(),0,'running',?)",(&id,&task.name,source))?;
@@ -354,7 +347,7 @@ impl Execution {
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
             .env("NODE_PATH", app.data.join("node_modules"))
-            .envs(self.env.iter().cloned())
+            .envs(&self.env)
             .env(
                 "SDECK_FILE",
                 file.as_deref().unwrap_or_else(|| FilePath::new("")),
