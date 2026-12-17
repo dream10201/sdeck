@@ -118,6 +118,8 @@ pub struct Config {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub system_packages: Vec<String>,
+    #[serde(default)]
+    pub install_script: String,
     pub session_hours: u64,
     pub page_size: u32,
     pub history_limit: u32,
@@ -130,6 +132,7 @@ impl Default for Config {
             tasks: vec![],
             variables: vec![],
             system_packages: vec![],
+            install_script: String::new(),
             channels: vec![],
             session_hours: 168,
             page_size: 20,
@@ -168,6 +171,10 @@ impl Config {
             "名称或 ID 重复、为空或过长"
         );
         packages::validate_system(&self.system_packages)?;
+        ensure!(
+            self.install_script.len() <= 16384 && !self.install_script.contains('\0'),
+            "安装脚本不能包含空字符或超过 16 KiB"
+        );
         let mut variable_ids = HashSet::new();
         for v in &self.variables {
             ensure!(
@@ -826,6 +833,19 @@ mod tests {
     }
 
     #[test]
+    fn install_script_is_optional_and_bounded() -> Result<()> {
+        let mut old = serde_json::to_value(Config::default())?;
+        old.as_object_mut().unwrap().remove("install_script");
+        let mut config: Config = serde_json::from_value(old)?;
+        assert!(config.install_script.is_empty());
+        for script in ["echo\0bad".to_string(), "a".repeat(16385)] {
+            config.install_script = script;
+            assert!(config.validate().is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn changes_are_atomic_and_old_revisions_fail() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
@@ -833,6 +853,7 @@ mod tests {
         let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
         let mut config = db.config.clone();
         config.system_packages.push("libxml2".into());
+        config.install_script = "playwright install chromium".into();
         let old = db.revision;
         db.update(config.clone(), old)?;
         assert!(db.update(Config::default(), old).is_err());
@@ -843,6 +864,7 @@ mod tests {
         drop(db);
         let db = Store::open(&dir, &dir.join("tmpfs"))?;
         assert_eq!(db.config.system_packages, ["libxml2"]);
+        assert_eq!(db.config.install_script, "playwright install chromium");
         let status: String = db
             .sql
             .query_row("SELECT status FROM logs.runs", [], |r| r.get(0))?;

@@ -1,10 +1,25 @@
-use crate::{Api, App, Error};
+use crate::{Api, App, Error, files, jobs};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, path::Path, time::Duration};
-use tokio::process::Command;
+use std::{
+    collections::HashSet,
+    ffi::{CString, OsStr},
+    fs::{self, File},
+    io,
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, MetadataExt},
+        },
+    },
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
 
 pub fn validate_system(names: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
@@ -30,6 +45,7 @@ async fn missing_system(names: &[String]) -> Result<Vec<String>> {
     let result = Command::new("/usr/bin/dpkg-query")
         .env_clear()
         .current_dir("/")
+        .kill_on_drop(true)
         .args(["-W", "-f=${Package}\t${db:Status-Status}\n", "--"])
         .args(names)
         .output()
@@ -52,7 +68,7 @@ async fn missing_system(names: &[String]) -> Result<Vec<String>> {
 }
 
 async fn apt(args: &[&str], names: &[String]) -> Result<()> {
-    let result = Command::new("/usr/bin/apt-get")
+    let child = Command::new("/usr/bin/apt-get")
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("DEBIAN_FRONTEND", "noninteractive")
@@ -68,9 +84,18 @@ async fn apt(args: &[&str], names: &[String]) -> Result<()> {
         ])
         .args(args)
         .args(names.iter().map(|name| format!("?exact-name({name})")))
-        .output()
-        .await
+        .kill_on_drop(true)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("无法启动 APT")?;
+    let _group = jobs::Group(child.id().unwrap() as i32);
+    let result = child
+        .wait_with_output()
+        .await
+        .context("等待 APT 执行失败")?;
     let err = String::from_utf8_lossy(&result.stderr);
     ensure!(
         result.status.success(),
@@ -80,10 +105,8 @@ async fn apt(args: &[&str], names: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub async fn install_system(app: &App) -> Result<()> {
-    let _guard = app.installing.try_lock().context("正在处理其他依赖")?;
-    let names = app.db.lock().unwrap().config.system_packages.clone();
-    let missing = missing_system(&names).await?;
+async fn install_apt(names: &[String]) -> Result<()> {
+    let missing = missing_system(names).await?;
     if missing.is_empty() {
         return Ok(());
     }
@@ -110,6 +133,224 @@ pub async fn install_system(app: &App) -> Result<()> {
         remaining.join(", ")
     );
     Ok(())
+}
+
+// Resolve a copy of the path beneath the cache and operate on the opened inode.
+// Continuing the original syscall would let the script swap its path after validation.
+fn install_metadata(
+    listener: i32,
+    req: &libc::seccomp_notif,
+    work: &Path,
+    root: &File,
+) -> io::Result<()> {
+    use libc::*;
+    let args = req.data.args;
+    let times = req.data.nr as c_long == SYS_utimensat;
+    let at = times || req.data.nr as c_long == SYS_fchmodat;
+    let mem = File::open(format!("/proc/{}/mem", req.pid))?;
+    if unsafe { ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = if times && args[1] == 0 {
+        fs::read_link(format!("/proc/{}/fd/{}", req.pid, args[0] as i32))?
+    } else {
+        let mut buf = [0; PATH_MAX as usize];
+        let n = mem.read_at(&mut buf, args[at as usize])?;
+        let end = buf[..n]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let name = Path::new(OsStr::from_bytes(&buf[..end]));
+        if name.is_absolute() {
+            name.to_owned()
+        } else if !at || args[0] as i32 == AT_FDCWD {
+            fs::read_link(format!("/proc/{}/cwd", req.pid))?.join(name)
+        } else {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    };
+    let relative = path
+        .strip_prefix(work)
+        .map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let name = CString::new(relative.as_os_str().as_bytes())?;
+    let mut how: open_how = unsafe { std::mem::zeroed() };
+    how.flags = (O_PATH | O_CLOEXEC) as u64;
+    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV;
+    let fd = unsafe {
+        syscall(
+            SYS_openat2,
+            root.as_raw_fd(),
+            name.as_ptr(),
+            &how,
+            size_of::<open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd as i32) };
+    let meta = file.metadata()?;
+    if !(meta.is_dir() || meta.is_file() && meta.nlink() == 1)
+        || meta.ino() == root.metadata()?.ino()
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let target = CString::new(format!("/proc/self/fd/{fd}"))?;
+    let result = if times {
+        let mut stamp = [0u8; size_of::<[timespec; 2]>()];
+        let timespecs;
+        let ptr = if args[2] == 0 {
+            std::ptr::null()
+        } else {
+            mem.read_exact_at(&mut stamp, args[2])?;
+            timespecs = unsafe { stamp.as_ptr().cast::<[timespec; 2]>().read_unaligned() };
+            timespecs.as_ptr()
+        };
+        unsafe { utimensat(AT_FDCWD, target.as_ptr(), ptr, 0) }
+    } else {
+        unsafe { chmod(target.as_ptr(), args[1 + at as usize] as mode_t & 0o700) }
+    };
+    if result < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn monitor_install(listener: OwnedFd, work: PathBuf, root: File) -> io::Result<()> {
+    use libc::*;
+    let fd = listener.as_raw_fd();
+    let mut event = pollfd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    loop {
+        if unsafe { poll(&mut event, 1, -1) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if event.revents & POLLIN == 0 {
+            return Ok(());
+        }
+        let mut req: seccomp_notif = unsafe { std::mem::zeroed() };
+        if unsafe { ioctl(fd, SECCOMP_IOCTL_NOTIF_RECV, &mut req) } < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(EINTR | ENOENT)) {
+                continue;
+            }
+            return Err(err);
+        }
+        let error = install_metadata(fd, &req, &work, &root)
+            .err()
+            .map_or(0, |e| -e.raw_os_error().unwrap_or(EPERM));
+        let reply = seccomp_notif_resp {
+            id: req.id,
+            error,
+            val: 0,
+            flags: 0,
+        };
+        if unsafe { ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, &reply) } < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(ENOENT) {
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn install_script(data: &Path, script: &str) -> Result<()> {
+    if script.trim().is_empty() {
+        return Ok(());
+    }
+    let work = files::resolve(data, "browsers")?;
+    fs::create_dir_all(&work)?;
+    let root = File::open(&work)?;
+    let (send, mut read) = pipe::pipe()?;
+    let fd = send.into_blocking_fd()?;
+    let mut cmd = Command::new(jobs::sandbox::runtime("bash")?);
+    cmd.args([
+        "--noprofile",
+        "--norc",
+        "-e",
+        "-o",
+        "pipefail",
+        "-c",
+        script,
+        "sdeck-install",
+    ])
+    .env_clear()
+    .env("HOME", &work)
+    .env("TMPDIR", &work)
+    .env("LANG", "C.UTF-8")
+    .env("NODE_PATH", data.join("node_modules"))
+    .current_dir(&work)
+    .stdin(Stdio::null())
+    .stdout(fd.try_clone()?)
+    .stderr(fd)
+    .kill_on_drop(true)
+    .process_group(0);
+    let (mut child, listener) = jobs::sandbox::spawn_install(cmd, data, &work)?;
+    let group = jobs::Group(child.id().unwrap() as i32);
+    let monitor = tokio::task::spawn_blocking(move || monitor_install(listener, work, root));
+    let mut tail = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut eof = false;
+    let status = loop {
+        tokio::select! {
+            result = child.wait() => break result?,
+            n = read.read(&mut buf), if !eof => {
+                let n = n?;
+                eof = n == 0;
+                tail.extend_from_slice(&buf[..n]);
+                tail.drain(..tail.len().saturating_sub(2000));
+            }
+        }
+    };
+    drop(group);
+    monitor.await??;
+    if !status.success() {
+        while let Ok(n) = read.try_read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+        }
+        let text = String::from_utf8_lossy(&tail[tail.len().saturating_sub(2000)..]);
+        anyhow::bail!("安装脚本失败（{status}）\n{}", text.trim());
+    }
+    Ok(())
+}
+
+pub async fn install_system(app: &App) -> Result<()> {
+    let _guard = app.installing.try_lock().context("正在处理其他依赖")?;
+    let (names, script) = {
+        let db = app.db.lock().unwrap();
+        (
+            db.config.system_packages.clone(),
+            db.config.install_script.clone(),
+        )
+    };
+    let result = tokio::time::timeout(Duration::from_secs(600), async {
+        install_apt(&names).await?;
+        install_script(&app.data, &script).await
+    })
+    .await
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("启动安装超时（10 分钟）")));
+    if let Err(e) = &result {
+        if let Err(err) = app
+            .db
+            .lock()
+            .unwrap()
+            .message("启动安装", &format!("{e:#}"))
+        {
+            eprintln!("记录启动安装失败信息时出错 {err:#}");
+        }
+        app.changed();
+    }
+    result
 }
 
 pub async fn apply_system(State(app): State<App>) -> Api<StatusCode> {
@@ -302,6 +543,52 @@ pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<Stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn install_script_writes_only_shared_files_and_stops_on_error() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let data = std::env::temp_dir().join(format!(
+            "sdeck-{}",
+            u64::from_ne_bytes(crate::auth::random())
+        ));
+        let cache = data.join("browsers");
+        install_script(&data, " \n").await?;
+        assert!(!cache.exists());
+        fs::create_dir_all(&cache)?;
+        let key = data.join("key");
+        fs::write(&key, "private\n")?;
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        symlink(&key, cache.join("link"))?;
+        if jobs::sandbox::abi().is_err() {
+            assert!(install_script(&data, "echo bad > result").await.is_err());
+        } else {
+            let script = r#"
+                test "$HOME" = "$PLAYWRIGHT_BROWSERS_PATH"
+                test "$PWD" = "$HOME"
+                test -z "$OAUTH_CLIENT_SECRET"
+                [[ "$PATH" == */venv*/bin:*/node_modules/.bin:* ]]
+                if read value < ../key || echo bad > ../key; then exit 1; fi
+                if chmod 777 ../key || chmod 777 link; then exit 2; fi
+                echo ready >> result
+                chmod 700 result
+                touch -m result
+                test -x result
+            "#;
+            for _ in 0..2 {
+                install_script(&data, script).await?;
+            }
+            assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
+            let err = install_script(&data, "echo problem >&2; false | true; echo bad > result")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("problem"));
+            assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
+            assert_eq!(fs::read_to_string(&key)?, "private\n");
+            assert_eq!(key.metadata()?.mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(data)?;
+        Ok(())
+    }
 
     #[test]
     fn system_packages_accept_only_distinct_debian_names() {

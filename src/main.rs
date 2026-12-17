@@ -241,14 +241,13 @@ async fn main() -> Result<()> {
     let addr = env::var("SDECK_LISTEN").unwrap_or_else(|_| "127.0.0.1:8052".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("SDeck {addr}");
-    if let Err(e) = packages::install_system(&app).await {
-        eprintln!("系统库安装失败 {e:#}");
-        app.db
-            .lock()
-            .unwrap()
-            .message("系统库", &format!("安装失败 · {e}"))?;
-    }
-    let scheduler = tokio::spawn(jobs::scheduler(app.clone()));
+    let startup = app.clone();
+    let scheduler = tokio::spawn(async move {
+        if let Err(e) = packages::install_system(&startup).await {
+            eprintln!("启动安装失败 {e:#}");
+        }
+        jobs::scheduler(startup).await
+    });
     let shutdown = app.clone();
     axum::serve(listener, router(app.clone()))
         .with_graceful_shutdown(async move {

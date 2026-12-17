@@ -14,11 +14,13 @@ docker run -d --name sdeck --restart unless-stopped \
 
 每次发布时拉取 Node.js Current 和 Python 3 的最新稳定镜像。Python 虚拟环境按主次版本隔离，跨版本升级后需要为新环境安装依赖。
 
-### 系统库
+### 启动安装
 
-在「语言与依赖 → 系统库」中填写 Debian 包名，每行一个。保存时立即安装，启动时自动补装缺失的包。清单随配置持久化，软件包由 APT 安装到容器系统。移出清单不会卸载软件包。
+「语言与依赖 → 启动安装」可分别填写系统库和 Bash 安装脚本。点击「保存并执行」或启动服务时，先补装缺失的系统库，再运行脚本。两项均可留空。总限时 10 分钟，失败信息写入消息记录。服务启动时，面板可用，调度器等待安装结束。
 
-系统库安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。默认容器用户为 UID 1000。
+- 系统库每行填写一个 Debian 包名。APT 安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。移出清单不会卸载软件包。
+- 安装脚本使用 Bash 的 `-e -o pipefail`，每次启动都会执行。命令优先使用 Python 虚拟环境和 `node_modules/.bin`。脚本不接收面板变量，可写目录为 `/data/browsers`，其中的文件对所有任务只读、可执行。脚本需要 Landlock 和 seccomp 用户通知支持。
+- Playwright 的系统依赖和字体通过 APT 安装。安装 Python 或 Node.js 的 `playwright` 包后，安装脚本可填写 `playwright install chromium`。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`。隔离环境中启动无头 Chromium 时传入 `--no-zygote` 和 `--in-process-gpu`。
 
 ## 运行命令
 
@@ -32,7 +34,7 @@ docker run -d --name sdeck --restart unless-stopped \
 | `.jar` | `java -jar "$SDECK_FILE" "$@"` |
 | 其他文件 | `"$SDECK_FILE" "$@"` |
 
-镜像内置 Bash、Node.js 和 Python。JAR 需要 Java 运行环境，可在系统库中安装 `default-jre-headless`。Linux 程序需匹配容器架构和运行库，文件所在挂载点须允许执行。
+镜像内置 Bash、Node.js 和 Python。JAR 需要 Java 运行环境，可在启动安装中添加 `default-jre-headless`。Linux 程序需匹配容器架构和运行库，文件所在挂载点须允许执行。
 
 脚本编辑器和任务文件选择器按目录加载，每页最多 100 项。搜索只匹配当前目录。新建文件、上传和解压默认使用当前目录。
 
@@ -91,7 +93,7 @@ TZ=Asia/Shanghai
 - 新建和复制任务默认不授予面板变量。按标签或名称筛选后可以批量勾选。每条变量独立授权，新增同名项或更改标签不会扩大授权范围。
 - 同名变量只合并任务已选且启用的项。按环境变量列表顺序用 `&` 连接，保留重复值。单项直接使用原值，没有符合条件的项则不注入。
 - 变量值加密存储，不回显。编辑时留空保留原值。日志遮盖已注入变量的原值。
-- 脚本保留网络访问能力。已授权的变量可被脚本读取和发送。依赖安装在任务隔离范围之外。
+- 脚本保留网络访问能力。已授权的变量可被脚本读取和发送。APT、npm、pip 由面板在任务隔离范围之外运行。
 
 ## 数据
 

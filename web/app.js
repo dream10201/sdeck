@@ -178,9 +178,10 @@ form.onsubmit = async (e) => {
   const data = new FormData(form)
   try {
     await submit(Object.fromEntries(data), data)
-    dialog.close()
+    if (button.isConnected) dialog.close()
   } catch (err) {
-    fail(err)
+    if (button.isConnected) fail(err)
+    else toast(err.message, true)
   } finally {
     button.disabled = false
   }
@@ -433,6 +434,11 @@ function records(data) {
   )
 }
 function deps() {
+  const libraries = cfg.system_packages.map((name) => {
+    const missing = packages.missing.includes(name)
+    return `<code class="badge ${missing ? 'failure' : 'success'}">${html(name)}${missing ? ' · 待安装' : ''}</code>`
+  })
+  if (cfg.install_script.trim()) libraries.push('<span class="badge">Bash 安装脚本</span>')
   const list = packages.items.filter((v) => matches(v.name) && (!filter || v.runtime === filter))
   const rows = slice(list).map((v) => {
     const key = packages.items.indexOf(v)
@@ -447,10 +453,10 @@ function deps() {
     title(
       '语言与依赖',
       '管理系统库和脚本依赖。',
-      btn('libraries', '系统库', '', '', 'packages') + add('安装依赖'),
+      btn('libraries', '启动安装', '', '', 'packages') + add('安装依赖'),
     ) +
     `<div class="grid runtimes"><div class="panel row">${fileLabel('x.js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
-    ${cfg.system_packages.length ? panel('系统库', `<div class="row libraries">${cfg.system_packages.map((name) => `<code class="badge ${packages.missing.includes(name) ? 'failure' : 'success'}">${html(name)}${packages.missing.includes(name) ? ' · 待安装' : ''}</code>`).join('')}</div>`, btn('libraries', '管理')) : ''}
+    ${libraries.length ? panel('启动安装', `<div class="row libraries">${libraries.join('')}</div>`, btn('libraries', '管理')) : ''}
     <section class="panel">${toolbar(`<select aria-label="运行环境"  id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
   )
 }
@@ -460,7 +466,7 @@ function settings() {
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
-  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、系统库清单和通知配置。变量值及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
+  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、启动安装和通知配置。变量值及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
   ${panel('关于 SDeck', `<div class="body"><p>基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> 重构</p><small>Copyright 2025 engigu · Apache License 2.0</small><a href="https://github.com/dream10201/sdeck">查看项目 →</a></div>`)}
   </div>`
   )
@@ -835,7 +841,7 @@ function taskModal(key, copy = false, path = '') {
     <div class="command"><div class="row"><label for="command">运行命令</label><span class="spacer"></span><button id="resetCommand" class="link" type="button">恢复自动命令</button></div>
     <textarea id="command" name="command" rows="2" spellcheck="false" autocapitalize="off" placeholder="输入 Bash 命令或选择任务文件">${html(t.command || defaultCommand(t.path))}</textarea>
     <small>自定义命令使用 Bash。<code>"$SDECK_FILE"</code> 引用所选文件，<code>"$@"</code> 引用任务参数。</small>
-    <small id="javaHint" hidden>运行 JAR 需要 Java，可在系统库中安装 default-jre-headless。</small></div>
+    <small id="javaHint" hidden>运行 JAR 需要 Java，可在启动安装中添加 default-jre-headless。</small></div>
     <div class="pair">${select('触发方式', 'mode', { cron: 'Cron 定时', manual: '仅手动', startup: '服务启动时' }, mode)}${num('超时秒数 · 0 不限制', 'timeout', t)}</div>
     <div class="pair" id="plan">${field('Cron · 5 或 6 段', 'cron', mode === 'cron' ? t.cron : '0 9 * * *') + select('快捷填入', 'preset', presets, '')}</div>
     ${field('备注', 'note', t.note)}
@@ -1007,30 +1013,33 @@ async function manage(action, runtime, items) {
   await render()
   toast('依赖已更新')
 }
-function systemLibraries() {
+function startupInstall() {
   modal(
-    '系统库',
-    `<label>Debian 包名 · 每行一个<textarea name="libraries" rows="7" spellcheck="false" placeholder="libgl1&#10;libglib2.0-0t64">${html(cfg.system_packages.join('\n'))}</textarea></label>
-    <small>使用 APT 安装到容器系统，需要 root 和可写的根文件系统。启动时自动补装缺失的包。移出清单不会卸载已安装的包。</small>`,
+    '启动安装',
+    `<label>系统库 · Debian 包名，每行一个<textarea name="libraries" rows="4" spellcheck="false" placeholder="libgl1&#10;libglib2.0-0t64">${html(cfg.system_packages.join('\n'))}</textarea></label>
+    <small>APT 只补装缺失的包，需要 root 和可写的根文件系统。移出清单不会卸载软件包。</small>
+    <label>安装脚本 · Bash<textarea name="install_script" rows="6" spellcheck="false" autocapitalize="off" maxlength="16384" placeholder="playwright install chromium">${html(cfg.install_script)}</textarea></label>
+    <small>每次启动和点击保存时，先补装系统库，再执行脚本，限时 10 分钟。两项均可留空。脚本可使用已安装的 Python 和 Node.js 命令。工作目录 <code>/data/browsers</code> 对所有任务只读。</small>`,
     async (v) => {
-      const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
-      if (system_packages.join('\n') !== cfg.system_packages.join('\n')) {
-        await persist({ ...cfg, system_packages }, formRevision)
-        formRevision = state.revision
-      }
-      if (!system_packages.length) return
       const button = $('[type=submit]', form)
+      const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
+      const install_script = v.install_script.trim() ? v.install_script : ''
+      if (system_packages.join('\n') !== cfg.system_packages.join('\n') || install_script !== cfg.install_script) {
+        await persist({ ...cfg, system_packages, install_script }, formRevision)
+        if (button.isConnected) formRevision = state.revision
+      }
+      if (!system_packages.length && !install_script) return
       button.textContent = '正在安装…'
       try {
         await api('packages/system', {})
-        toast('系统库已就绪')
+        toast('启动安装已完成')
       } finally {
-        button.textContent = '保存并安装'
+        button.textContent = '保存并执行'
         packages = null
         if (page === 'packages') await render()
       }
     },
-    '保存并安装',
+    '保存并执行',
   )
 }
 function install() {
@@ -1115,7 +1124,7 @@ function pickFiles(mode) {
           status.textContent = `正在传输 ${index + 1}/${selected.length} · ${file.name} · ${fileSize(file.size)}`
         }
         if (mode === 'restore') {
-          if (!confirm('恢复将切换当前脚本和任务配置，仅导入可信备份。继续吗？')) return
+          if (!confirm('恢复将替换脚本和配置，安装脚本将在下次启动时执行。仅导入可信备份。继续吗？')) return
           await api('restore', file)
         } else if (mode === 'extract') {
           const path = prompt('解压到新目录', joinPath(folder, file.name.replace(/\.zip$/i, '')))
@@ -1163,7 +1172,7 @@ async function action(act, id) {
       if (page === 'packages') return install()
       return resourceModal()
     case 'libraries':
-      return systemLibraries()
+      return startupInstall()
     case 'editTags':
       return editTags()
     case 'edit':
