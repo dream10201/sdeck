@@ -333,17 +333,17 @@ impl Execution {
             .map(|d| files::resolve(&self.root, d))
             .collect::<Result<Vec<_>>>()?;
         cmd.env_clear();
-        sandbox::apply(&mut cmd, data, &work, &self.root, file.as_deref(), &dirs)
+        let tmp = sandbox::apply(&mut cmd, data, &work, &self.root, file.as_deref(), &dirs)
             .context("无法启用脚本隔离")?;
         if !self.task.cwd.is_empty() {
             let cwd = files::resolve(&work, &self.task.cwd)?;
-            std::fs::create_dir_all(&cwd)?;
+            files::directory(&cwd, true)?;
             cmd.current_dir(cwd);
         }
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
         cmd.env("HOME", &work)
-            .env("TMPDIR", &work)
+            .env("TMPDIR", tmp.as_ref().map_or(&work, |link| &link.0))
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
             .env("NODE_PATH", data.join("node_modules"))
@@ -719,6 +719,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn system_chromium_can_start_without_detaching_or_following_private_links() -> Result<()>
+    {
+        use std::fs;
+        if !sandbox::system_chromium() || sandbox::abi().is_err() {
+            return Ok(());
+        }
+        let data =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let root = data.join("scripts");
+        let file = root.join("project/main.py");
+        let work = data.join("work").join("x".repeat(64));
+        fs::create_dir_all(&work)?;
+        fs::create_dir_all(file.parent().unwrap())?;
+        fs::write(data.join("key"), "private")?;
+        fs::write(
+            &file,
+            r#"
+import os, socket, subprocess
+group = os.getpgrp()
+os.setsid()
+assert os.getpgrp() == group
+os.symlink("../../key", "SingletonLock")
+try:
+    open("SingletonLock")
+except PermissionError:
+    pass
+else:
+    raise AssertionError("private file readable")
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.bind(os.environ["TMPDIR"] + "/SingletonSocket")
+subprocess.run(["/usr/bin/chromium", "--version"], check=True)
+"#,
+        )?;
+        let mut cmd = task_command(&data, Some(&file), "")?;
+        cmd.env_clear();
+        let tmp = sandbox::apply(&mut cmd, &data, &work, &root, Some(&file), &[])?.unwrap();
+        let out = cmd
+            .env("HOME", &work)
+            .env("TMPDIR", &tmp.0)
+            .output()
+            .await?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(work.join("SingletonSocket").exists());
+        fs::remove_dir_all(data)?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn script_and_children_have_a_private_work_directory() -> Result<()> {
         use std::fs;
         let dir =
@@ -795,6 +847,8 @@ pub(crate) mod sandbox {
     const READ: u64 = 1 << 2;
     const READ_DIR: u64 = 1 << 3;
     const TREE: u64 = READ | READ_DIR;
+    const MAKE_SOCK: u64 = 1 << 9;
+    const MAKE_SYM: u64 = 1 << 12;
     const TRUNCATE: u64 = 1 << 14;
     const WORK: u64 =
         TREE | WRITE | TRUNCATE | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 13);
@@ -838,6 +892,14 @@ pub(crate) mod sandbox {
                 .read(true)
                 .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
                 .open(path)?;
+            self.add(file, access)
+        }
+
+        fn allow_task_path(&self, path: &Path, access: u64) -> io::Result<()> {
+            self.add(crate::files::open_no_links(path, libc::O_PATH)?, access)
+        }
+
+        fn add(&self, file: std::fs::File, access: u64) -> io::Result<()> {
             let rule = PathRule {
                 access,
                 fd: file.as_raw_fd(),
@@ -853,7 +915,7 @@ pub(crate) mod sandbox {
     }
 
     // Landlock does not cover ownership, mode and timestamp changes.
-    fn filter(version: i64) -> Vec<libc::sock_filter> {
+    fn filter(version: i64, chromium: bool) -> Vec<libc::sock_filter> {
         use libc::*;
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000003e;
@@ -882,7 +944,6 @@ pub(crate) mod sandbox {
             SYS_process_vm_writev,
             SYS_pidfd_getfd,
             SYS_io_uring_setup,
-            SYS_setsid,
             SYS_setpgid,
             #[cfg(target_arch = "x86_64")]
             SYS_chmod,
@@ -911,6 +972,13 @@ pub(crate) mod sandbox {
             op(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
             op(BPF_JMP | BPF_JGE | BPF_K, 0, 1, 0x40000000),
             reject,
+            op(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, SYS_setsid as u32),
+            // Crashpad requires success, but the child must stay in the task's process group.
+            if chromium {
+                op(BPF_RET, 0, 0, SECCOMP_RET_ERRNO)
+            } else {
+                reject
+            },
         ];
         let signals = [
             SYS_kill,
@@ -937,6 +1005,11 @@ pub(crate) mod sandbox {
             .with_context(|| format!("找不到 {name}"))
     }
 
+    pub fn system_chromium() -> bool {
+        Path::new("/usr/bin/chromium").is_file()
+            && Path::new("/usr/lib/chromium/chromium").is_file()
+    }
+
     pub fn apply(
         cmd: &mut Command,
         data: &Path,
@@ -944,17 +1017,21 @@ pub(crate) mod sandbox {
         root: &Path,
         script: Option<&Path>,
         dirs: &[PathBuf],
-    ) -> Result<()> {
+    ) -> Result<Option<crate::files::Staged>> {
         let project = script.and_then(Path::parent).filter(|&dir| dir != root);
         cmd.current_dir(project.unwrap_or(work));
         let version = abi()?;
         let rules = Rules::new(version)?;
+        let chromium = system_chromium();
+        let writable = if chromium { WORK | MAKE_SYM } else { WORK };
         let program = Path::new(cmd.as_std().get_program());
-        rules.allow(program, READ | EXEC)?;
+        if Some(program) != script {
+            rules.allow(program, READ | EXEC)?;
+        }
         if let Some(dir) = project {
-            rules.allow(dir, WORK | EXEC)?;
+            rules.allow_task_path(dir, writable | EXEC)?;
         } else if let Some(file) = script {
-            rules.allow(file, READ | EXEC)?;
+            rules.allow_task_path(file, READ | EXEC)?;
         }
         let mut search = vec![data.join(crate::packages::venv()).join("bin")];
         let shell = program.file_name().is_some_and(|p| p == "bash");
@@ -983,9 +1060,30 @@ pub(crate) mod sandbox {
             }
         }
         search.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
-        rules.allow(work, WORK)?;
+        if chromium {
+            rules.allow(Path::new("/proc/cpuinfo"), READ)?;
+            let config = Path::new("/etc/chromium.d");
+            if config.is_dir() {
+                ensure!(
+                    !data.starts_with(config),
+                    "数据目录与 Chromium 配置目录重叠"
+                );
+                rules.allow(config, TREE)?;
+            }
+            if !shell {
+                for name in [
+                    "chromium", "sh", "uname", "grep", "expr", "find", "findmnt", "ls", "tr", "cut",
+                ] {
+                    let path = Path::new("/usr/bin").join(name);
+                    if path.is_file() {
+                        rules.allow(&path, READ | EXEC)?;
+                    }
+                }
+            }
+        }
+        rules.allow_task_path(work, if chromium { writable | MAKE_SOCK } else { WORK })?;
         for path in dirs {
-            rules.allow(path, TREE)?;
+            rules.allow_task_path(path, TREE)?;
         }
         for name in [
             "/usr/lib",
@@ -1079,7 +1177,7 @@ pub(crate) mod sandbox {
             }
         }
         cmd.env("PATH", std::env::join_paths(search)?);
-        let mut program = filter(version);
+        let mut program = filter(version, chromium);
         // No allocation or locking is permitted between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
@@ -1105,6 +1203,17 @@ pub(crate) mod sandbox {
                 Ok(())
             });
         }
-        Ok(())
+        // Chromium binds a pathname socket in TMPDIR. Linux sun_path has 108 bytes including NUL.
+        if chromium
+            && work.as_os_str().len() + "/org.chromium.Chromium.XXXXXX/SingletonSocket".len() >= 108
+        {
+            let link = PathBuf::from(format!(
+                "/tmp/sdeck-{:x}",
+                u128::from_ne_bytes(crate::auth::random())
+            ));
+            std::os::unix::fs::symlink(work, &link)?;
+            return Ok(Some(crate::files::Staged(link)));
+        }
+        Ok(None)
     }
 }

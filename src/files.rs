@@ -14,9 +14,16 @@ use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    ffi::CString,
     fs,
     io::{self, Read, Seek, Write},
-    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileExt, OpenOptionsExt, PermissionsExt},
+        },
+    },
     path::{Path, PathBuf},
 };
 use tokio::io::AsyncWriteExt;
@@ -55,6 +62,53 @@ pub fn resolve(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+// A running task can replace a path component between validation and open.
+pub fn open_no_links(path: &Path, flags: i32) -> io::Result<fs::File> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (flags | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &how,
+            size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd as i32) })
+}
+
+fn fd_path(dir: &fs::File) -> PathBuf {
+    format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
+}
+
+pub fn directory(path: &Path, create: bool) -> Result<fs::File> {
+    let flags = libc::O_PATH | libc::O_DIRECTORY;
+    match open_no_links(path, flags) {
+        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+            let (_parent, target) = pinned(path, true)?;
+            if let Err(e) = fs::create_dir(target)
+                && e.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(e.into());
+            }
+            Ok(open_no_links(path, flags)?)
+        }
+        result => Ok(result?),
+    }
+}
+
+fn pinned(path: &Path, create_parents: bool) -> Result<(fs::File, PathBuf)> {
+    let dir = directory(path.parent().context("无效路径")?, create_parents)?;
+    let target = fd_path(&dir).join(path.file_name().context("无效路径")?);
+    Ok((dir, target))
+}
+
 pub fn check_task(root: &Path, t: &Task) -> Result<()> {
     if !t.path.is_empty() {
         ensure!(
@@ -70,14 +124,13 @@ pub fn check_task(root: &Path, t: &Task) -> Result<()> {
 }
 
 fn archive_entries(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
-    ensure!(!dir.is_symlink(), "不允许符号链接");
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(fd_path(&directory(dir, false)?))? {
         let entry = entry?;
-        let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_symlink() || entry.file_name() == "__pycache__" {
             continue;
         }
+        let path = dir.join(entry.file_name());
         let name = path
             .strip_prefix(root)?
             .to_str()
@@ -112,7 +165,7 @@ fn list_directory(root: &Path, query: Directory) -> Result<Value> {
     ensure!(!dir.is_symlink() && dir.is_dir(), "目录不存在或不可访问");
     let search = query.q.trim().to_lowercase();
     let mut entries = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(fd_path(&directory(&dir, false)?))? {
         let entry = entry?;
         let kind = entry.file_type()?;
         if !kind.is_dir() && (query.dirs || !kind.is_file()) {
@@ -124,7 +177,7 @@ fn list_directory(root: &Path, query: Directory) -> Result<Value> {
         if name == "__pycache__" || (!search.is_empty() && !name.to_lowercase().contains(&search)) {
             continue;
         }
-        let path = entry.path();
+        let path = dir.join(&name);
         let relative = path
             .strip_prefix(root)?
             .to_str()
@@ -169,19 +222,28 @@ pub struct Name {
     path: String,
 }
 
-fn content(path: &Path) -> Result<Option<String>> {
-    ensure!(path.is_file(), "文件不存在");
-    if path.metadata()?.len() > MAX_TEXT as u64 {
-        return Ok(None);
+fn open_file(path: &Path) -> Result<(fs::File, u64)> {
+    let file = open_no_links(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "文件不存在");
+    Ok((file, meta.len()))
+}
+
+fn content(path: &Path) -> Result<(u64, Option<String>)> {
+    let (file, size) = open_file(path)?;
+    if size > MAX_TEXT as u64 {
+        return Ok((size, None));
     }
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_TEXT as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= MAX_TEXT, "文件过大");
     if bytes
         .iter()
         .any(|&b| b < 32 && !matches!(b, b'\r' | b'\n' | b'\t' | 12))
     {
-        return Ok(None);
+        return Ok((size, None));
     }
-    Ok(String::from_utf8(bytes).ok())
+    Ok((size, String::from_utf8(bytes).ok()))
 }
 
 fn set_executable_mode(file: &fs::File) -> Result<()> {
@@ -193,7 +255,7 @@ fn set_executable_mode(file: &fs::File) -> Result<()> {
     Ok(())
 }
 
-struct Staged(PathBuf);
+pub(crate) struct Staged(pub PathBuf);
 
 impl Drop for Staged {
     fn drop(&mut self) {
@@ -244,7 +306,7 @@ pub async fn upload(State(app): State<App>, Query(q): Query<Name>, body: Body) -
         ensure!(db.root == root, "脚本目录已切换，请重新上传");
         let dest = resolve(&root, &q.path)?;
         ensure_available(&dest)?;
-        fs::create_dir_all(dest.parent().context("无效路径")?)?;
+        let (_parent, dest) = pinned(&dest, true)?;
         set_executable_mode(&fs::File::open(&staged.0)?)?;
         fs::hard_link(&staged.0, &dest)?;
         Ok(())
@@ -297,14 +359,9 @@ pub async fn download(State(app): State<App>, Query(q): Query<Name>) -> Api<impl
         .iter()
         .map(|b| format!("%{b:02X}"))
         .collect::<String>();
-    let mut src = app
-        .query(move |db| {
-            let path = resolve(&db.root, &q.path)?;
-            ensure!(path.is_file(), "文件不存在");
-            Ok(fs::File::open(path)?)
-        })
+    let (mut src, size) = app
+        .query(move |db| open_file(&resolve(&db.root, &q.path)?))
         .await?;
-    let size = src.metadata().context("无法读取文件属性")?.len();
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
@@ -332,8 +389,8 @@ pub fn hash(bytes: &[u8]) -> String {
 pub async fn read(State(app): State<App>, Query(name): Query<Name>) -> Api {
     app.query(move |db| {
         let path = resolve(&db.root, &name.path)?;
-        let size = path.metadata().context("无法读取文件")?.len();
-        Ok(Json(match content(&path)? {
+        let (size, text) = content(&path)?;
+        Ok(Json(match text {
             Some(text) => json!({"size":size,"hash":hash(text.as_bytes()),"text":text}),
             None => json!({"size":size,"text":null,"large":size>MAX_TEXT as u64}),
         }))
@@ -368,14 +425,14 @@ fn atomic_save(path: &Path, text: &str, expected: Option<String>) -> Result<()> 
     );
     if let Some(expected) = expected {
         ensure!(
-            hash(content(path)?.context("文件不支持在线编辑")?.as_bytes()) == expected,
+            hash(content(path)?.1.context("文件不支持在线编辑")?.as_bytes()) == expected,
             "文件已修改，请重新打开"
         );
     } else {
         ensure_available(path)?;
     }
+    let (_parent, path) = pinned(path, true)?;
     let parent = path.parent().context("无效路径")?;
-    fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".sdeck-{:x}", u64::from_ne_bytes(auth::random())));
     let mut file = fs::OpenOptions::new()
         .create_new(true)
@@ -404,7 +461,10 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     atomic_save(&resolve(root, &path)?, &text, expected)?;
                     return Ok(json!({"hash":hash(text.as_bytes())}));
                 }
-                Edit::Mkdir { path } => fs::create_dir(resolve(root, &path)?)?,
+                Edit::Mkdir { path } => {
+                    let (_parent, target) = pinned(&resolve(root, &path)?, false)?;
+                    fs::create_dir(target)?;
+                }
                 Edit::Delete { path } => {
                     let target = resolve(root, &path)?;
                     for t in &db.config.tasks {
@@ -414,9 +474,12 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                             t.name
                         );
                     }
-                    if target.is_dir() {
-                        ensure!(target.read_dir()?.next().is_none(), "目录非空");
-                        fs::remove_dir(target)?
+                    let (_parent, target) = pinned(&target, false)?;
+                    if target.symlink_metadata()?.is_dir() {
+                        fs::remove_dir(target).map_err(|e| match e.kind() {
+                            io::ErrorKind::DirectoryNotEmpty => anyhow::anyhow!("目录非空"),
+                            _ => e.into(),
+                        })?
                     } else {
                         fs::remove_file(target)?
                     }
@@ -437,6 +500,8 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                         }
                     }
                     db.check(&cfg)?;
+                    let (_from, old) = pinned(&old, false)?;
+                    let (_to, new) = pinned(&new, false)?;
                     fs::rename(&old, &new)?;
                     if let Err(e) = db.replace(cfg, root.clone()) {
                         fs::rename(new, old)?;
@@ -469,8 +534,7 @@ fn archive(root: &Path, cfg: Option<&Config>, out: impl Write) -> Result<()> {
         if name.ends_with('/') {
             zip.add_directory(dest, opts)?;
         } else {
-            let mut source = fs::File::open(resolve(root, &name)?)?;
-            let size = source.metadata()?.len();
+            let (mut source, size) = open_file(&resolve(root, &name)?)?;
             total += size;
             ensure!(size <= MAX_FILE && total <= MAX_TOTAL, "文件超出备份限制");
             zip.start_file(dest, opts)?;
@@ -593,6 +657,7 @@ async fn import(app: App, body: Body, folder: Option<String>) -> Api<StatusCode>
             } else {
                 let target = resolve(&db.root, &folder.context("缺少解压目录")?)?;
                 ensure!(!target.try_exists()?, "目录已存在");
+                let (_parent, target) = pinned(&target, false)?;
                 fs::rename(&temp, target)?;
             }
             app.changed();
@@ -681,6 +746,28 @@ mod tests {
     }
 
     #[test]
+    fn task_link_cannot_redirect_panel_file_access() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let file = dir.join("project/cache/result");
+        let (_parent, target) = pinned(&file, true)?;
+        fs::rename(dir.join("project"), dir.join("moved"))?;
+        fs::create_dir_all(dir.join("private/cache"))?;
+        fs::write(dir.join("private/cache/result"), "secret")?;
+        symlink("private", dir.join("project"))?;
+        assert!(content(&file).is_err());
+        assert!(pinned(&file, true).is_err());
+        fs::write(target, "ok")?;
+        assert_eq!(fs::read_to_string(dir.join("moved/cache/result"))?, "ok");
+        assert_eq!(
+            fs::read_to_string(dir.join("private/cache/result"))?,
+            "secret"
+        );
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn reject_symlinks_and_stale_edits() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
@@ -691,10 +778,10 @@ mod tests {
         atomic_save(&file, "first", None)?;
         assert!(atomic_save(&file, "second", None).is_err());
         assert!(atomic_save(&file, "stale", Some(hash(b"old"))).is_err());
-        assert_eq!(content(&file)?.as_deref(), Some("first"));
+        assert_eq!(content(&file)?.1.as_deref(), Some("first"));
         let raw = [0x7f, b'E', b'L', b'F', 0, 255, 128, 2];
         fs::write(dir.join("raw"), raw)?;
-        assert!(content(&dir.join("raw"))?.is_none());
+        assert!(content(&dir.join("raw"))?.1.is_none());
         let mut bytes = Vec::new();
         let config = Config {
             install_script: "playwright install chromium".into(),
@@ -707,7 +794,7 @@ mod tests {
         let restored = unpack(Cursor::new(bytes), &dst, true)?.unwrap();
         assert_eq!(restored.install_script, config.install_script);
         assert!(!restored.install_script_confirmed);
-        assert_eq!(content(&dst.join("ok.py"))?.as_deref(), Some("first"));
+        assert_eq!(content(&dst.join("ok.py"))?.1.as_deref(), Some("first"));
         assert_eq!(fs::read(dst.join("raw"))?, raw);
         assert_eq!(
             fs::metadata(dst.join("raw"))?.permissions().mode() & 0o700,
