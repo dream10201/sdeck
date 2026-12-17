@@ -813,17 +813,8 @@ pub(crate) mod sandbox {
         }
     }
 
-    fn op(code: u32, jt: u8, jf: u8, k: u32) -> libc::sock_filter {
-        libc::sock_filter {
-            code: code as u16,
-            jt,
-            jf,
-            k,
-        }
-    }
-
     // Landlock does not cover ownership, mode and timestamp changes.
-    fn filter(version: i64, install: bool) -> Vec<libc::sock_filter> {
+    fn filter(version: i64) -> Vec<libc::sock_filter> {
         use libc::*;
         #[cfg(target_arch = "x86_64")]
         const ARCH: u32 = 0xc000003e;
@@ -834,9 +825,11 @@ pub(crate) mod sandbox {
         const REMOVEXATTRAT: c_long = 466;
         let denied = [
             SYS_fchmod,
+            SYS_fchmodat,
             FCHMODAT2,
             SYS_fchown,
             SYS_fchownat,
+            SYS_utimensat,
             SYS_setxattr,
             SYS_lsetxattr,
             SYS_fsetxattr,
@@ -853,6 +846,8 @@ pub(crate) mod sandbox {
             SYS_setsid,
             SYS_setpgid,
             #[cfg(target_arch = "x86_64")]
+            SYS_chmod,
+            #[cfg(target_arch = "x86_64")]
             SYS_chown,
             #[cfg(target_arch = "x86_64")]
             SYS_lchown,
@@ -863,6 +858,12 @@ pub(crate) mod sandbox {
             #[cfg(target_arch = "x86_64")]
             SYS_futimesat,
         ];
+        let op = |code: u32, jt, jf, k| sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
         let reject = op(BPF_RET, 0, 0, SECCOMP_RET_ERRNO | EPERM as u32);
         let mut program = vec![
             op(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
@@ -880,11 +881,7 @@ pub(crate) mod sandbox {
             SYS_rt_sigqueueinfo,
             SYS_rt_tgsigqueueinfo,
         ];
-        for &nr in denied
-            .iter()
-            .chain(signals.iter().filter(|_| version < 6))
-            .chain(METADATA.iter().filter(|_| !install))
-        {
+        for &nr in denied.iter().chain(signals.iter().filter(|_| version < 6)) {
             program.push(op(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr as u32));
             program.push(reject);
         }
@@ -901,57 +898,6 @@ pub(crate) mod sandbox {
             .with_context(|| format!("找不到 {name}"))
     }
 
-    const METADATA: &[libc::c_long] = &[
-        libc::SYS_fchmodat,
-        libc::SYS_utimensat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_chmod,
-    ];
-
-    pub fn spawn_install(
-        mut cmd: Command,
-        data: &Path,
-        work: &Path,
-    ) -> Result<(tokio::process::Child, OwnedFd)> {
-        use libc::*;
-        setup(&mut cmd, data, work, None, None, &[], true)?;
-        let handle = tokio::runtime::Handle::current();
-        // The listener filter is inherited by the installer and must never attach to a runtime worker.
-        std::thread::Builder::new()
-            .spawn(move || -> io::Result<_> {
-                let _enter = handle.enter();
-                let mut ops = vec![op(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0)];
-                for &nr in METADATA {
-                    ops.push(op(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr as u32));
-                    ops.push(op(BPF_RET, 0, 0, SECCOMP_RET_USER_NOTIF));
-                }
-                ops.push(op(BPF_RET, 0, 0, SECCOMP_RET_ALLOW));
-                let filter = sock_fprog {
-                    len: ops.len() as u16,
-                    filter: ops.as_mut_ptr(),
-                };
-                let listener = unsafe {
-                    if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    let fd = syscall(
-                        SYS_seccomp,
-                        SECCOMP_SET_MODE_FILTER,
-                        SECCOMP_FILTER_FLAG_NEW_LISTENER,
-                        &filter,
-                    );
-                    if fd < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    OwnedFd::from_raw_fd(fd as i32)
-                };
-                Ok((cmd.spawn()?, listener))
-            })?
-            .join()
-            .map_err(|_| anyhow::anyhow!("安装进程启动失败"))?
-            .context("无法在隔离环境中启动安装脚本")
-    }
-
     pub fn apply(
         cmd: &mut Command,
         data: &Path,
@@ -962,18 +908,6 @@ pub(crate) mod sandbox {
     ) -> Result<()> {
         let project = script.and_then(Path::parent).filter(|&dir| dir != root);
         cmd.current_dir(project.unwrap_or(work));
-        setup(cmd, data, work, script, project, dirs, false)
-    }
-
-    fn setup(
-        cmd: &mut Command,
-        data: &Path,
-        work: &Path,
-        script: Option<&Path>,
-        project: Option<&Path>,
-        dirs: &[PathBuf],
-        install: bool,
-    ) -> Result<()> {
         let version = abi()?;
         let rules = Rules::new(version)?;
         let program = Path::new(cmd.as_std().get_program());
@@ -984,9 +918,6 @@ pub(crate) mod sandbox {
             rules.allow(file, READ | EXEC)?;
         }
         let mut search = vec![data.join(crate::packages::venv()).join("bin")];
-        if install {
-            search.push(data.join("node_modules/.bin"));
-        }
         let shell = program.file_name().is_some_and(|p| p == "bash");
         if shell || project.is_some() {
             for name in ["node", "python3", "java"] {
@@ -1108,7 +1039,7 @@ pub(crate) mod sandbox {
             }
         }
         cmd.env("PATH", std::env::join_paths(search)?);
-        let mut program = filter(version, install);
+        let mut program = filter(version);
         // No allocation or locking is permitted between fork and exec.
         unsafe {
             cmd.pre_exec(move || {

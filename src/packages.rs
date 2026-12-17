@@ -3,22 +3,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    collections::HashSet,
-    ffi::{CString, OsStr},
-    fs::{self, File},
-    io,
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileExt, MetadataExt},
-        },
-    },
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::{collections::HashSet, env, fs, path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
 
 pub fn validate_system(names: &[String]) -> Result<()> {
@@ -135,166 +120,51 @@ async fn install_apt(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-// Resolve a copy of the path beneath the cache and operate on the opened inode.
-// Continuing the original syscall would let the script swap its path after validation.
-fn install_metadata(
-    listener: i32,
-    req: &libc::seccomp_notif,
-    work: &Path,
-    root: &File,
-) -> io::Result<()> {
-    use libc::*;
-    let args = req.data.args;
-    let times = req.data.nr as c_long == SYS_utimensat;
-    let at = times || req.data.nr as c_long == SYS_fchmodat;
-    let mem = File::open(format!("/proc/{}/mem", req.pid))?;
-    if unsafe { ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &req.id) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let path = if times && args[1] == 0 {
-        fs::read_link(format!("/proc/{}/fd/{}", req.pid, args[0] as i32))?
-    } else {
-        let mut buf = [0; PATH_MAX as usize];
-        let n = mem.read_at(&mut buf, args[at as usize])?;
-        let end = buf[..n]
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let name = Path::new(OsStr::from_bytes(&buf[..end]));
-        if name.is_absolute() {
-            name.to_owned()
-        } else if !at || args[0] as i32 == AT_FDCWD {
-            fs::read_link(format!("/proc/{}/cwd", req.pid))?.join(name)
-        } else {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-    };
-    let relative = path
-        .strip_prefix(work)
-        .map_err(|_| io::ErrorKind::PermissionDenied)?;
-    let name = CString::new(relative.as_os_str().as_bytes())?;
-    let mut how: open_how = unsafe { std::mem::zeroed() };
-    how.flags = (O_PATH | O_CLOEXEC) as u64;
-    how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV;
-    let fd = unsafe {
-        syscall(
-            SYS_openat2,
-            root.as_raw_fd(),
-            name.as_ptr(),
-            &how,
-            size_of::<open_how>(),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_fd(fd as i32) };
-    let meta = file.metadata()?;
-    if !(meta.is_dir() || meta.is_file() && meta.nlink() == 1)
-        || meta.ino() == root.metadata()?.ino()
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let target = CString::new(format!("/proc/self/fd/{fd}"))?;
-    let result = if times {
-        let mut stamp = [0u8; size_of::<[timespec; 2]>()];
-        let timespecs;
-        let ptr = if args[2] == 0 {
-            std::ptr::null()
-        } else {
-            mem.read_exact_at(&mut stamp, args[2])?;
-            timespecs = unsafe { stamp.as_ptr().cast::<[timespec; 2]>().read_unaligned() };
-            timespecs.as_ptr()
-        };
-        unsafe { utimensat(AT_FDCWD, target.as_ptr(), ptr, 0) }
-    } else {
-        unsafe { chmod(target.as_ptr(), args[1 + at as usize] as mode_t & 0o700) }
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn monitor_install(listener: OwnedFd, work: PathBuf, root: File) -> io::Result<()> {
-    use libc::*;
-    let fd = listener.as_raw_fd();
-    let mut event = pollfd {
-        fd,
-        events: POLLIN,
-        revents: 0,
-    };
-    loop {
-        if unsafe { poll(&mut event, 1, -1) } < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if event.revents & POLLIN == 0 {
-            return Ok(());
-        }
-        let mut req: seccomp_notif = unsafe { std::mem::zeroed() };
-        if unsafe { ioctl(fd, SECCOMP_IOCTL_NOTIF_RECV, &mut req) } < 0 {
-            let err = io::Error::last_os_error();
-            if matches!(err.raw_os_error(), Some(EINTR | ENOENT)) {
-                continue;
-            }
-            return Err(err);
-        }
-        let error = install_metadata(fd, &req, &work, &root)
-            .err()
-            .map_or(0, |e| -e.raw_os_error().unwrap_or(EPERM));
-        let reply = seccomp_notif_resp {
-            id: req.id,
-            error,
-            val: 0,
-            flags: 0,
-        };
-        if unsafe { ioctl(fd, SECCOMP_IOCTL_NOTIF_SEND, &reply) } < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(ENOENT) {
-                return Err(err);
-            }
-        }
-    }
-}
-
 async fn install_script(data: &Path, script: &str) -> Result<()> {
     if script.trim().is_empty() {
         return Ok(());
     }
     let work = files::resolve(data, "browsers")?;
     fs::create_dir_all(&work)?;
-    let root = File::open(&work)?;
+    let path = env::var_os("PATH").unwrap_or_default();
+    let search = [
+        data.join(venv()).join("bin"),
+        data.join("node_modules/.bin"),
+    ]
+    .into_iter()
+    .chain(env::split_paths(&path).filter(|p| p.is_absolute()))
+    .chain(env::split_paths(
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ));
     let (send, mut read) = pipe::pipe()?;
     let fd = send.into_blocking_fd()?;
-    let mut cmd = Command::new(jobs::sandbox::runtime("bash")?);
-    cmd.args([
-        "--noprofile",
-        "--norc",
-        "-e",
-        "-o",
-        "pipefail",
-        "-c",
-        script,
-        "sdeck-install",
-    ])
-    .env_clear()
-    .env("HOME", &work)
-    .env("TMPDIR", &work)
-    .env("LANG", "C.UTF-8")
-    .env("NODE_PATH", data.join("node_modules"))
-    .current_dir(&work)
-    .stdin(Stdio::null())
-    .stdout(fd.try_clone()?)
-    .stderr(fd)
-    .kill_on_drop(true)
-    .process_group(0);
-    let (mut child, listener) = jobs::sandbox::spawn_install(cmd, data, &work)?;
+    let mut child = Command::new("/bin/bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-e",
+            "-o",
+            "pipefail",
+            "-c",
+            script,
+            "sdeck-install",
+        ])
+        .env_clear()
+        .env("PATH", env::join_paths(search)?)
+        .env("HOME", data)
+        .env("DEBIAN_FRONTEND", "noninteractive")
+        .env("LANG", "C.UTF-8")
+        .env("PLAYWRIGHT_BROWSERS_PATH", &work)
+        .env("NODE_PATH", data.join("node_modules"))
+        .current_dir(&work)
+        .stdin(Stdio::null())
+        .stdout(fd.try_clone()?)
+        .stderr(fd)
+        .kill_on_drop(true)
+        .process_group(0)
+        .spawn()
+        .context("无法启动安装脚本")?;
     let group = jobs::Group(child.id().unwrap() as i32);
-    let monitor = tokio::task::spawn_blocking(move || monitor_install(listener, work, root));
     let mut tail = Vec::new();
     let mut buf = [0u8; 4096];
     let mut eof = false;
@@ -310,7 +180,6 @@ async fn install_script(data: &Path, script: &str) -> Result<()> {
         }
     };
     drop(group);
-    monitor.await??;
     if !status.success() {
         while let Ok(n) = read.try_read(&mut buf) {
             if n == 0 {
@@ -330,12 +199,17 @@ pub async fn install_system(app: &App) -> Result<()> {
         let db = app.db.lock().unwrap();
         (
             db.config.system_packages.clone(),
-            db.config.install_script.clone(),
+            db.config
+                .install_script_confirmed
+                .then(|| db.config.install_script.clone()),
         )
     };
     let result = tokio::time::timeout(Duration::from_secs(600), async {
         install_apt(&names).await?;
-        install_script(&app.data, &script).await
+        if let Some(script) = script {
+            install_script(&app.data, &script).await?;
+        }
+        Ok(())
     })
     .await
     .unwrap_or_else(|_| Err(anyhow::anyhow!("启动安装超时（10 分钟）")));
@@ -545,8 +419,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn install_script_writes_only_shared_files_and_stops_on_error() -> Result<()> {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+    async fn install_script_uses_service_permissions_and_stops_on_error() -> Result<()> {
         let data = std::env::temp_dir().join(format!(
             "sdeck-{}",
             u64::from_ne_bytes(crate::auth::random())
@@ -554,38 +427,28 @@ mod tests {
         let cache = data.join("browsers");
         install_script(&data, " \n").await?;
         assert!(!cache.exists());
-        fs::create_dir_all(&cache)?;
-        let key = data.join("key");
-        fs::write(&key, "private\n")?;
-        fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
-        symlink(&key, cache.join("link"))?;
-        if jobs::sandbox::abi().is_err() {
-            assert!(install_script(&data, "echo bad > result").await.is_err());
-        } else {
-            let script = r#"
-                test "$HOME" = "$PLAYWRIGHT_BROWSERS_PATH"
-                test "$PWD" = "$HOME"
-                test -z "$OAUTH_CLIENT_SECRET"
-                [[ "$PATH" == */venv*/bin:*/node_modules/.bin:* ]]
-                if read value < ../key || echo bad > ../key; then exit 1; fi
-                if chmod 777 ../key || chmod 777 link; then exit 2; fi
-                echo ready >> result
-                chmod 700 result
-                touch -m result
-                test -x result
-            "#;
-            for _ in 0..2 {
-                install_script(&data, script).await?;
-            }
-            assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
-            let err = install_script(&data, "echo problem >&2; false | true; echo bad > result")
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("problem"));
-            assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
-            assert_eq!(fs::read_to_string(&key)?, "private\n");
-            assert_eq!(key.metadata()?.mode() & 0o777, 0o600);
+        let script = r#"
+            test "$PWD" = "$PLAYWRIGHT_BROWSERS_PATH"
+            test "$NODE_PATH" = "$HOME/node_modules"
+            test -z "$OAUTH_CLIENT_SECRET"
+            test "$DEBIAN_FRONTEND" = noninteractive
+            [[ "$PATH" == */venv*/bin:*/node_modules/.bin:* ]]
+            echo "$EUID" > ../uid
+            chmod 600 ../uid
+            echo ready >> result
+        "#;
+        for _ in 0..2 {
+            install_script(&data, script).await?;
         }
+        assert_eq!(
+            fs::read_to_string(data.join("uid"))?.trim(),
+            unsafe { libc::geteuid() }.to_string()
+        );
+        let err = install_script(&data, "echo problem >&2; false | true; echo bad > result")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("problem"));
+        assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
         fs::remove_dir_all(data)?;
         Ok(())
     }

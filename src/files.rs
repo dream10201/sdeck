@@ -532,7 +532,9 @@ fn unpack(input: impl Read + Seek, dir: &Path, restore: bool) -> Result<Option<C
             let mut bytes = Vec::new();
             file.take(size + 1).read_to_end(&mut bytes)?;
             ensure!(bytes.len() as u64 == size, "备份配置大小不匹配");
-            cfg = Some(serde_json::from_slice(&bytes)?);
+            let mut config: Config = serde_json::from_slice(&bytes)?;
+            config.install_script_confirmed = false;
+            cfg = Some(config);
             continue;
         }
         let path = if restore {
@@ -697,10 +699,17 @@ mod tests {
         fs::write(dir.join("raw"), raw)?;
         assert!(content(&dir.join("raw"))?.is_none());
         let mut bytes = Vec::new();
-        archive(&dir, Some(&Config::default()), &mut bytes)?;
+        let config = Config {
+            install_script: "playwright install chromium".into(),
+            install_script_confirmed: true,
+            ..Config::default()
+        };
+        archive(&dir, Some(&config), &mut bytes)?;
         let dst = dir.join("copy");
         fs::create_dir(&dst)?;
-        assert!(unpack(Cursor::new(bytes), &dst, true)?.is_some());
+        let restored = unpack(Cursor::new(bytes), &dst, true)?.unwrap();
+        assert_eq!(restored.install_script, config.install_script);
+        assert!(!restored.install_script_confirmed);
         assert_eq!(content(&dst.join("ok.py"))?.as_deref(), Some("first"));
         assert_eq!(fs::read(dst.join("raw"))?, raw);
         assert_eq!(

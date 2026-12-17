@@ -19,8 +19,9 @@ docker run -d --name sdeck --restart unless-stopped \
 「语言与依赖 → 启动安装」可分别填写系统库和 Bash 安装脚本。点击「保存并执行」或启动服务时，先补装缺失的系统库，再运行脚本。两项均可留空。总限时 10 分钟，失败信息写入消息记录。服务启动时，面板可用，调度器等待安装结束。
 
 - 系统库每行填写一个 Debian 包名。APT 安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。移出清单不会卸载软件包。
-- 安装脚本使用 Bash 的 `-e -o pipefail`，每次启动都会执行。命令优先使用 Python 虚拟环境和 `node_modules/.bin`。脚本不接收面板变量，可写目录为 `/data/browsers`，其中的文件对所有任务只读、可执行。脚本需要 Landlock 和 seccomp 用户通知支持。
-- Playwright 的系统依赖和字体通过 APT 安装。安装 Python 或 Node.js 的 `playwright` 包后，安装脚本可填写 `playwright install chromium`。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`。隔离环境中启动无头 Chromium 时传入 `--no-zygote` 和 `--in-process-gpu`。
+- 安装脚本及其调用的程序继承 SDeck 进程的权限，不受任务沙箱限制，可读写面板数据库和密钥。容器以 root 运行时，安装脚本也以 root 运行。仅使用可信脚本和依赖。恢复备份会清除脚本的确认状态。标记为「待确认」的脚本需在「启动安装」中确认后才会执行。
+- 脚本使用 Bash 的 `-e -o pipefail`，工作目录为 `/data/browsers`，`HOME` 为 `/data`。启动时清空继承的环境变量，优先使用 Python 虚拟环境和 `node_modules/.bin` 中的命令。面板变量不注入安装脚本。
+- 安装 Python 或 Node.js 的 `playwright` 包后，可用 `playwright install chromium` 安装浏览器。具备 APT 安装权限时，`playwright install --with-deps chromium` 可同时安装系统依赖。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`，任务对该目录只有读取和执行权限。隔离环境中启动无头 Chromium 时传入 `--no-zygote` 和 `--in-process-gpu`。
 
 ## 运行命令
 
@@ -86,7 +87,7 @@ TZ=Asia/Shanghai
 
 ## 任务隔离
 
-脚本执行需要宿主机启用 Linux Landlock ABI 3 或更高版本，容器策略须允许 Landlock 和 seccomp。无法建立隔离时拒绝执行，面板仍可用。
+普通任务执行需要宿主机启用 Linux Landlock ABI 3 或更高版本，容器策略须允许 Landlock 和 seccomp。无法建立隔离时拒绝执行普通任务，面板和启动安装仍可用。
 
 - 子目录中的脚本默认从所在目录运行，可读写和执行该目录及其子目录中的文件，包括其他脚本。前置、主脚本和后置脚本分别按各自路径授权。
 - 脚本根目录下的文件默认只授权文件自身。根目录脚本和纯命令默认从任务独立工作区 `/data/work/<任务 ID>` 运行。

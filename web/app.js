@@ -318,7 +318,7 @@ function tasks() {
     title('调度管理', `共 ${cfg.tasks.length} 个脚本任务 · UTC${state.zone}`, add('新建脚本任务')) +
     (state.landlock
       ? ''
-      : '<p class="danger" role="alert">无法使用 Landlock ABI 3，已阻止脚本运行。请检查宿主机内核与容器安全策略。</p>') +
+      : '<p class="danger" role="alert">无法使用 Landlock ABI 3，已阻止任务运行。请检查宿主机内核与容器安全策略。</p>') +
     `<section class="panel">${toolbar(statusFilter({ enabled: '已启用', disabled: '已停用', running: '运行中' }) + batch, '搜索任务、脚本或备注…')}
     ${table(['<input type="checkbox" id="pickAll" aria-label="选择本页">', '任务 / 脚本', '计划 / 下次执行', '最近执行', '启用', '操作'], data, '暂无任务，点击「新建脚本任务」开始') + pages(list.length)}</section>`
   )
@@ -438,7 +438,12 @@ function deps() {
     const missing = packages.missing.includes(name)
     return `<code class="badge ${missing ? 'failure' : 'success'}">${html(name)}${missing ? ' · 待安装' : ''}</code>`
   })
-  if (cfg.install_script.trim()) libraries.push('<span class="badge">Bash 安装脚本</span>')
+  if (cfg.install_script.trim())
+    libraries.push(
+      cfg.install_script_confirmed
+        ? '<span class="badge">Bash 安装脚本</span>'
+        : '<span class="badge failure">安装脚本 · 待确认</span>',
+    )
   const list = packages.items.filter((v) => matches(v.name) && (!filter || v.runtime === filter))
   const rows = slice(list).map((v) => {
     const key = packages.items.indexOf(v)
@@ -1023,18 +1028,22 @@ async function manage(action, runtime, items) {
   toast('依赖已更新')
 }
 function startupInstall() {
+  const user = state.install_uid === 0 ? 'root（UID 0）' : `UID ${state.install_uid}`
+  const pending = cfg.install_script.trim() && !cfg.install_script_confirmed
+  const action = pending ? '确认并执行' : '保存并执行'
   modal(
     '启动安装',
     `<label>系统库 · Debian 包名，每行一个<textarea name="libraries" rows="4" spellcheck="false" placeholder="libgl1&#10;libglib2.0-0t64">${html(cfg.system_packages.join('\n'))}</textarea></label>
     <small>APT 只补装缺失的包，需要 root 和可写的根文件系统。移出清单不会卸载软件包。</small>
     <label>安装脚本 · Bash<textarea name="install_script" rows="6" spellcheck="false" autocapitalize="off" maxlength="16384" placeholder="playwright install chromium">${html(cfg.install_script)}</textarea></label>
-    <small>每次启动和点击保存时，先补装系统库，再执行脚本，限时 10 分钟。两项均可留空。脚本可使用已安装的 Python 和 Node.js 命令。工作目录 <code>/data/browsers</code> 对所有任务只读。</small>`,
+    <small class="danger">安装脚本及其调用的程序以 SDeck 运行用户 ${html(user)} 的权限执行，不受任务沙箱限制，可读写面板数据库和密钥。仅使用可信脚本和依赖。</small>
+    <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}立即执行，每次启动时再次执行。先补装系统库，再运行脚本，总限时 10 分钟。两项均可留空。</small>`,
     async (v) => {
       const button = $('[type=submit]', form)
       const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
       const install_script = v.install_script.trim() ? v.install_script : ''
-      if (system_packages.join('\n') !== cfg.system_packages.join('\n') || install_script !== cfg.install_script) {
-        await persist({ ...cfg, system_packages, install_script }, formRevision)
+      if (pending || system_packages.join('\n') !== cfg.system_packages.join('\n') || install_script !== cfg.install_script) {
+        await persist({ ...cfg, system_packages, install_script, install_script_confirmed: !!install_script }, formRevision)
         if (button.isConnected) formRevision = state.revision
       }
       if (!system_packages.length && !install_script) return
@@ -1043,12 +1052,12 @@ function startupInstall() {
         await api('packages/system', {})
         toast('启动安装已完成')
       } finally {
-        button.textContent = '保存并执行'
+        button.textContent = action
         packages = null
         if (page === 'packages') await render()
       }
     },
-    '保存并执行',
+    action,
   )
 }
 function install() {
@@ -1133,7 +1142,7 @@ function pickFiles(mode) {
           status.textContent = `正在传输 ${index + 1}/${selected.length} · ${file.name} · ${fileSize(file.size)}`
         }
         if (mode === 'restore') {
-          if (!confirm('恢复将替换脚本和配置，安装脚本将在下次启动时执行。仅导入可信备份。继续吗？')) return
+          if (!confirm('恢复将替换脚本和配置。安装脚本需在「启动安装」中重新确认后才会执行。仅导入可信备份。继续吗？')) return
           await api('restore', file)
         } else if (mode === 'extract') {
           const path = prompt('解压到新目录', joinPath(folder, file.name.replace(/\.zip$/i, '')))

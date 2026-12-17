@@ -120,6 +120,8 @@ pub struct Config {
     pub system_packages: Vec<String>,
     #[serde(default)]
     pub install_script: String,
+    #[serde(default)]
+    pub install_script_confirmed: bool,
     pub session_hours: u64,
     pub page_size: u32,
     pub history_limit: u32,
@@ -133,6 +135,7 @@ impl Default for Config {
             variables: vec![],
             system_packages: vec![],
             install_script: String::new(),
+            install_script_confirmed: false,
             channels: vec![],
             session_hours: 168,
             page_size: 20,
@@ -563,7 +566,7 @@ pub async fn state(
         }
         let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
     }).await?;
     *cache = Some(Snapshot {
