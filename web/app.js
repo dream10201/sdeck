@@ -28,6 +28,7 @@ const paths = {
   stop: 'M5 5h14v14H5z',
   check: 'M4 12l5 5L20 6',
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',
+  download: 'M4 15v5h16v-5M12 3v13l-6-6m6 6 6-6',
   upload: 'M4 15v5h16v-5M12 16V3M6 9l6-6 6 6',
   folder: 'M3 5h7l2 3h9v12H3z',
   file: 'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4',
@@ -205,8 +206,30 @@ const slice = (rows) => rows.slice(offset * cfg.page_size, (offset + 1) * cfg.pa
 const statusFilter = (values) =>
   `<select id="filter" aria-label="状态筛选">${options({ '': '全部状态', ...values }, filter)}</select>`
 const cronText = (t) => (!t.cron ? '仅手动' : t.cron === '@startup' ? '启动时' : t.cron)
-const fileLabel = (path) =>
-  `<span class="fileLabel ${path.endsWith('.py') ? 'py' : 'js'}">${path.endsWith('.py') ? 'Py' : 'JS'}</span>`
+function fileKind(path) {
+  if (!path) return 'CMD'
+  if (/\.py$/i.test(path)) return 'Py'
+  if (/\.(js|cjs|mjs)$/i.test(path)) return 'JS'
+  if (/\.(sh|bash)$/i.test(path)) return 'SH'
+  if (/\.jar$/i.test(path)) return 'JAR'
+  return 'BIN'
+}
+function fileLabel(path) {
+  const kind = fileKind(path)
+  return `<span class="fileLabel ${kind.toLowerCase()}">${kind}</span>`
+}
+function defaultCommand(path) {
+  if (!path) return ''
+  const interpreter = { Py: 'python3 -u -B ', JS: 'node ', SH: 'bash ', JAR: 'java -jar ', BIN: '' }[
+    fileKind(path)
+  ]
+  return interpreter + '"$SDECK_FILE" "$@"'
+}
+function fileSize(n) {
+  if (n < 1024) return n + ' B'
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KiB'
+  return (n / 1024 / 1024).toFixed(1) + ' MiB'
+}
 function chart() {
   const max = Math.max(1, ...state.trend.map(([n]) => n))
   const bars = state.trend
@@ -281,7 +304,7 @@ function tasks() {
       busy = state.running.find((r) => r.task === t.id)
     return [
       `<input class="pick" type="checkbox" aria-label="选择 ${html(t.name)}" data-key="${t.id}" ${selection.has(t.id) ? 'checked' : ''}>`,
-      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${html(t.path)}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
+      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${html(t.path || '自定义命令')}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
       `<code>${html(cronText(t))}</code><small>${date(state.next[t.id])}</small>`,
       `${badge(busy ? 'running' : last?.status)}<small>${date(last?.started)}</small>`,
       `<button role="switch" aria-label="启用 ${html(t.name)}" aria-checked="${t.enabled}" data-act="toggle" data-id="${t.id}"></button>`,
@@ -414,7 +437,7 @@ function deps() {
       '管理系统库和脚本依赖。',
       btn('libraries', '系统库', '', '', 'packages') + add('安装依赖'),
     ) +
-    `<div class="grid runtimes"><div class="panel row">${fileLabel('js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
+    `<div class="grid runtimes"><div class="panel row">${fileLabel('x.js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
     ${cfg.system_packages.length ? panel('系统库', `<div class="row libraries">${cfg.system_packages.map((name) => `<code class="badge ${packages.missing.includes(name) ? 'failure' : 'success'}">${html(name)}${packages.missing.includes(name) ? ' · 待安装' : ''}</code>`).join('')}</div>`, btn('libraries', '管理')) : ''}
     <section class="panel">${toolbar(`<select aria-label="运行环境"  id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
   )
@@ -434,10 +457,13 @@ function filePage() {
   return (
     title(
       '脚本编辑',
-      'Python · Node.js',
-      btn('mkdir', '新建目录', '', '', 'folder') + btn('upload', '上传', '', '', 'upload') + add('新建文件'),
+      '上传任意文件 · 单文件最多 1 GiB',
+      btn('mkdir', '新建目录', '', '', 'folder') +
+        btn('extract', '解压 ZIP') +
+        btn('upload', '上传', '', '', 'upload') +
+        add('新建文件'),
     ) +
-    `<section class="panel editor"><div class="browser">${toolbar('', '搜索文件…')}<div id="tree"></div><a href="/api/backup?scripts=true">下载脚本 ZIP</a></div><div id="codePane">${empty('选择文件开始编辑', add('新建文件'))}</div></section>`
+    `<p id="transfer" role="status" hidden></p><section class="panel editor"><div class="browser">${toolbar('', '搜索文件…')}<div id="tree"></div><a href="/api/backup?scripts=true">下载脚本 ZIP</a></div><div id="codePane">${empty('选择文件开始编辑', add('新建文件'))}</div></section>`
   )
 }
 function fileTree() {
@@ -452,6 +478,8 @@ function fileTree() {
       .join('') || '<p>暂无文件</p>'
 }
 const tokens = {
+  shell:
+    /(#.*)|("(?:\\.|[^"\\\n])*"|'[^'\n]*')|(\b(?:if|then|else|fi|elif|case|esac|while|for|do|done|in|function|return|exit|local|export|set)\b)|(\$[\w@?#]+|\b\d+\b)|(\b(?:echo|printf|read|cd|test|exec|source)\b)/g,
   python:
     /(#.*)|("""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(\b(?:and|as|assert|async|await|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|match|case|nonlocal|not|or|pass|raise|return|try|while|with|yield)\b)|(\b(?:True|False|None|\d+(?:\.\d+)?)\b)|(\b[a-zA-Z_]\w*(?=\s*\())/g,
   node: /(\/\/.*|\/\*[\s\S]*?(?:\*\/|$))|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\[\s\S]|[^`\\])*`)|(\b(?:as|async|await|break|case|catch|class|const|continue|default|delete|do|else|export|extends|finally|for|from|function|if|import|in|instanceof|let|new|of|return|static|switch|this|throw|try|typeof|var|while|yield)\b)|(\b(?:true|false|null|undefined|\d+(?:\.\d+)?)\b)|(\b[a-zA-Z_]\w*(?=\s*\())/g,
@@ -468,8 +496,19 @@ function highlight(text, pattern) {
 }
 function showFile() {
   const { path, text } = editor
+  const download = `<a class="btn" href="/api/download?${new URLSearchParams({ path })}" download>${icon('download')}下载</a>`
+  const header = `<div class="tools"><b>${html(path)}</b><small id="dirty"></small><span class="spacer"></span>${download}${btn('schedule', '新建脚本任务', path)}</div>`
+  if (text === null) {
+    dirty = false
+    $('#codePane').innerHTML =
+      header +
+      `<div class="empty">${icon('file')}<h2>${fileSize(editor.size)}</h2><p>${editor.large ? '超过 4 MiB，无法在线编辑' : '二进制文件，无法在线编辑'}</p></div>`
+    fileTree()
+    return
+  }
   $('#codePane').innerHTML =
-    `<div class="tools"><b>${html(path)}</b><small id="dirty"></small><span class="spacer"></span>${/\.(py|js|mjs|cjs)$/.test(path) ? btn('schedule', '新建脚本任务', path) : ''}${btn('saveFile', '保存', '', 'primary')}</div><div class="code"><pre id="lines" aria-hidden="true"></pre><div class="source"><pre id="highlight" aria-hidden="true"></pre><textarea id="source" autocapitalize="off" spellcheck="false" wrap="off" aria-label="编辑脚本"></textarea></div></div><div class="foot"><small id="pos"></small><small>UTF-8 · Ctrl / ⌘ + S</small></div>`
+    header +
+    `<div class="code"><pre id="lines" aria-hidden="true"></pre><div class="source"><pre id="highlight" aria-hidden="true"></pre><textarea id="source" autocapitalize="off" spellcheck="false" wrap="off" aria-label="编辑脚本"></textarea></div></div><div class="foot"><small id="pos"></small><small>UTF-8 · Ctrl / ⌘ + S</small>${btn('saveFile', '保存', '', 'primary')}</div>`
   const input = $('#source'),
     numbers = $('#lines'),
     code = $('#highlight')
@@ -490,11 +529,7 @@ function showFile() {
     code.style.transform = `translate(${-input.scrollLeft}px, ${start * lineHeight - input.scrollTop}px)`
     if (firstLine === start) return
     firstLine = start
-    const pattern = editor.path.endsWith('.py')
-      ? tokens.python
-      : /\.(js|mjs|cjs)$/.test(editor.path)
-        ? tokens.node
-        : null
+    const pattern = { Py: tokens.python, JS: tokens.node, SH: tokens.shell }[fileKind(editor.path)]
     input.classList.toggle('colored', !!pattern)
     code.innerHTML = pattern ? highlight(lines.slice(start, start + block * 3).join('\n'), pattern) : ''
   }
@@ -617,19 +652,13 @@ function bindVariables() {
 async function taskModal(key, copy = false, path = '') {
   const entries = await api('files')
   const dirs = entries.filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1))
-  const scripts = entries.filter((s) => /\.(py|js|cjs|mjs)$/.test(s))
-  if (!scripts.length) {
-    modal(
-      '新建脚本任务',
-      '<p>还没有可用的脚本。先创建或上传 .py、.js、.cjs 或 .mjs 文件。</p><a class="btn primary" data-act="close" href="#files">打开脚本编辑器</a>',
-    )
-    return
-  }
+  const scripts = entries.filter((s) => !s.endsWith('/'))
   const original = cfg.tasks.find((t) => t.id === key)
   const t = original || {
     id: uid(),
     name: '',
-    path: path || scripts[0],
+    path: path || '',
+    command: '',
     enabled: true,
     vars: [],
     read_dirs: [],
@@ -655,14 +684,18 @@ async function taskModal(key, copy = false, path = '') {
     key && !copy ? '编辑脚本任务' : '新建脚本任务',
     `
     ${field('任务名称', 'name', t.name + (copy ? ' 副本' : ''), 'required maxlength="128" autofocus')}
-    ${select('脚本文件', 'path', scripts, t.path, 'required')}
+    <label>任务文件<select name="path"><option value="">不绑定文件 · 仅运行命令</option>${options(scripts, t.path)}</select></label>
+    <div class="command"><div class="row"><label for="command">运行命令</label><span class="spacer"></span><button id="resetCommand" class="link" type="button">恢复自动命令</button></div>
+    <textarea id="command" name="command" rows="2" spellcheck="false" autocapitalize="off" placeholder="输入 Bash 命令或选择任务文件">${html(t.command || defaultCommand(t.path))}</textarea>
+    <small>自定义命令使用 Bash。<code>"$SDECK_FILE"</code> 引用所选文件，<code>"$@"</code> 引用任务参数。</small>
+    <small id="javaHint" hidden>运行 JAR 需要 Java，可在系统库中安装 default-jre-headless。</small></div>
     <div class="pair">${select('触发方式', 'mode', { cron: 'Cron 定时', manual: '仅手动', startup: '服务启动时' }, mode)}${num('超时秒数 · 0 不限制', 'timeout', t)}</div>
     <div class="pair" id="plan">${field('Cron · 5 或 6 段', 'cron', mode === 'cron' ? t.cron : '0 9 * * *') + select('快捷填入', 'preset', presets, '')}</div>
     ${field('备注', 'note', t.note)}
     <div class="row">${check('启用', 'enabled', t.enabled) + check('置顶', 'pinned', t.pinned) + check('允许并行', 'parallel', t.parallel)}</div>
     <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(copy ? [] : t.vars)}</div></details>
-    <details><summary>脚本参数与目录权限</summary><div class="stack">
-    <label>脚本参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
+    <details><summary>任务参数与目录权限</summary><div class="stack">
+    <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作子目录', 'cwd', t.cwd, 'placeholder="相对于此任务的独立工作目录"')}
     <small>任务独享可写工作区。脚本只读，授权目录及其子目录中的文件对本任务可见。</small>
     ${many('额外只读目录', 'read_dirs', dirs, copy ? [] : t.read_dirs)}
@@ -674,6 +707,7 @@ async function taskModal(key, copy = false, path = '') {
       const task = {
         ...t,
         id: copy ? uid() : t.id,
+        command: v.command === defaultCommand(v.path) ? '' : v.command,
         cron: v.mode === 'manual' ? '' : v.mode === 'startup' ? '@startup' : v.cron.trim(),
         args: v.args ? v.args.split(/\r?\n/) : [],
         vars: fd.getAll('vars'),
@@ -686,6 +720,18 @@ async function taskModal(key, copy = false, path = '') {
     },
   )
   const f = form.elements
+  let auto = defaultCommand(t.path)
+  function updateCommand(reset = false) {
+    const next = defaultCommand(f.path.value)
+    if (reset || !f.command.value.trim() || f.command.value === auto) f.command.value = next
+    auto = next
+    f.command.required = !f.path.value
+    $('#resetCommand').hidden = !f.path.value
+    $('#javaHint').hidden = fileKind(f.path.value) !== 'JAR'
+  }
+  f.path.onchange = () => updateCommand()
+  $('#resetCommand').onclick = () => updateCommand(true)
+  updateCommand()
   bindVariables()
   f.mode.onchange = () => {
     f.cron.required = f.mode.value === 'cron'
@@ -907,34 +953,46 @@ async function remove(keys) {
   offset = 0
   await persist(next)
 }
-function pickFiles(restore) {
+function pickFiles(mode) {
   const input = $('#upload')
-  input.accept = restore ? '.zip' : ''
-  input.multiple = !restore
+  input.accept = mode === 'upload' ? '' : '.zip'
+  input.multiple = mode !== 'restore'
   input.value = ''
   input.onchange = async () => {
+    const status = $('#transfer')
     try {
-      for (const file of input.files) {
-        if (restore) {
+      const selected = [...input.files]
+      for (const [index, file] of selected.entries()) {
+        if (status) {
+          status.hidden = false
+          status.textContent = `正在传输 ${index + 1}/${selected.length} · ${file.name} · ${fileSize(file.size)}`
+        }
+        if (mode === 'restore') {
           if (!confirm('恢复将切换当前脚本和任务配置，仅导入可信备份。继续吗？')) return
           await api('restore', file)
-        } else if (/\.zip$/i.test(file.name)) {
-          const folder = prompt('解压到新目录', file.name.slice(0, -4))
-          if (folder) await api('extract?' + new URLSearchParams({ path: folder }), file)
+        } else if (mode === 'extract') {
+          const path = prompt('解压到新目录', file.name.replace(/\.zip$/i, ''))
+          if (!path) continue
+          await api('extract?' + new URLSearchParams({ path }), file)
         } else {
-          if (file.size > 1048576) throw new Error('文件超过 1 MiB')
-          const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
-          await api('files', { op: 'save', path: file.name, text })
+          if (file.size > 1024 ** 3) throw new Error('单文件超过 1 GiB')
+          await api('file?' + new URLSearchParams({ path: file.name }), file, 'PUT')
         }
       }
-      await refresh(true)
-      if (!restore) {
-        files = await api('files')
-        fileTree()
-      }
+      if (mode === 'restore') await refresh(true)
       toast('导入完成')
     } catch (e) {
       fail(e)
+    } finally {
+      if (status) status.hidden = true
+      if (page === 'files') {
+        try {
+          files = await api('files')
+          if ($('#tree')) fileTree()
+        } catch (e) {
+          fail(e)
+        }
+      }
     }
   }
   input.click()
@@ -1024,10 +1082,13 @@ async function action(act, id) {
         await api('files', { op: 'rename', path: id, to: v.path })
         if (editor && (editor.path === id || editor.path.startsWith(id + '/'))) {
           editor.path = v.path + editor.path.slice(id.length)
-          $('.tools b').textContent = editor.path
-          $('#source').oninput()
-          const schedule = $('[data-act=schedule]')
-          if (schedule) schedule.dataset.id = editor.path
+          if (editor.text === null) showFile()
+          else {
+            $('.tools b').textContent = editor.path
+            $('#source').oninput()
+            $('[data-act=schedule]').dataset.id = editor.path
+            $('.tools a').href = '/api/download?' + new URLSearchParams({ path: editor.path })
+          }
         }
         files = await api('files')
         fileTree()
@@ -1035,8 +1096,9 @@ async function action(act, id) {
       })
       break
     case 'upload':
+    case 'extract':
     case 'restore':
-      pickFiles(act === 'restore')
+      pickFiles(act)
       break
     case 'prefs':
       configure()

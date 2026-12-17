@@ -19,7 +19,7 @@ use serde_json::json;
 use std::{
     convert::Infallible,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path as FilePath, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -266,6 +266,44 @@ fn redact(pending: &mut Vec<u8>, masks: &[String], finished: bool) -> String {
     }
 }
 
+fn task_command(data: &FilePath, file: Option<&FilePath>, command: &str) -> Result<Command> {
+    if !command.trim().is_empty() {
+        let mut shell = Command::new(sandbox::runtime("bash")?);
+        shell.args(["--noprofile", "--norc", "-c", command, "sdeck"]);
+        return Ok(shell);
+    }
+    let path = file.context("请选择文件或填写运行命令")?;
+    let ext = path
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut cmd = match ext.as_str() {
+        "py" => {
+            let python = data.join(crate::packages::python());
+            let mut cmd = Command::new(if python.is_file() {
+                python
+            } else {
+                sandbox::runtime("python3")?
+            });
+            cmd.args(["-u", "-B"]);
+            cmd
+        }
+        "js" | "cjs" | "mjs" => Command::new(sandbox::runtime("node")?),
+        "sh" | "bash" => Command::new(sandbox::runtime("bash")?),
+        "jar" => {
+            let mut cmd = Command::new(
+                sandbox::runtime("java").context("请在系统库中安装 default-jre-headless")?,
+            );
+            cmd.arg("-jar");
+            cmd
+        }
+        _ => return Ok(Command::new(path)),
+    };
+    cmd.arg(path);
+    Ok(cmd)
+}
+
 impl Execution {
     fn append(&self, line: &str) {
         let mut text = self.output.lock().unwrap();
@@ -288,19 +326,11 @@ impl Execution {
     }
 
     async fn execute(&self, app: &App, path: &str, main: bool) -> Result<bool> {
-        let file = files::resolve(&self.root, path)?;
-        let mut cmd = if path.ends_with(".py") {
-            let env_python = app.data.join(crate::packages::python());
-            let mut p = if env_python.is_file() {
-                Command::new(env_python)
-            } else {
-                Command::new(sandbox::runtime("python3")?)
-            };
-            p.args(["-u", "-B"]);
-            p
-        } else {
-            Command::new(sandbox::runtime("node")?)
-        };
+        let file = (!path.is_empty())
+            .then(|| files::resolve(&self.root, path))
+            .transpose()?;
+        let command = if main { self.task.command.as_str() } else { "" };
+        let mut cmd = task_command(&app.data, file.as_deref(), command)?;
         let work = files::resolve(&app.data, &format!("work/{}", self.task.id))?;
         let cwd = if self.task.cwd.is_empty() {
             work.clone()
@@ -314,18 +344,21 @@ impl Execution {
             .iter()
             .map(|d| files::resolve(&self.root, d))
             .collect::<Result<Vec<_>>>()?;
-        sandbox::apply(&mut cmd, &app.data, &work, &file, &dirs).context("无法启用脚本隔离")?;
+        cmd.env_clear();
+        sandbox::apply(&mut cmd, &app.data, &work, file.as_deref(), &dirs)
+            .context("无法启用脚本隔离")?;
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
-        cmd.env_clear()
-            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-            .env("HOME", &work)
+        cmd.env("HOME", &work)
             .env("TMPDIR", &work)
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
             .env("NODE_PATH", app.data.join("node_modules"))
             .envs(self.env.iter().cloned())
-            .arg(file)
+            .env(
+                "SDECK_FILE",
+                file.as_deref().unwrap_or_else(|| FilePath::new("")),
+            )
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(fd.try_clone()?)
@@ -527,6 +560,39 @@ pub async fn test_notice(State(app): State<App>, Path(id): Path<String>) -> Api<
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn custom_command_keeps_filename_and_arguments_literal() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        std::fs::create_dir(&dir)?;
+        let file = dir.join("one $(echo X).sh");
+        std::fs::write(&file, "echo ok")?;
+        let mut cmd = task_command(&dir, Some(&file), r#"printf '%s\n' "$SDECK_FILE" "$@""#)?;
+        let arg = "two words; $(echo X)";
+        let result = cmd
+            .env_clear()
+            .env("SDECK_FILE", &file)
+            .arg(arg)
+            .current_dir(&dir)
+            .output()
+            .await?;
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout)?,
+            format!("{}\n{arg}\n", file.display())
+        );
+        let auto = task_command(&dir, Some(&file), "")?;
+        assert!(FilePath::new(auto.as_std().get_program()).ends_with("bash"));
+        assert_eq!(auto.as_std().get_args().last(), Some(file.as_os_str()));
+        assert!(task_command(&dir, None, " ").is_err());
+        assert!(task_command(&dir, None, "echo ok").is_ok());
+        let binary = dir.join("linux-arm64");
+        let direct = task_command(&dir, Some(&binary), "")?;
+        assert_eq!(direct.as_std().get_program(), binary.as_os_str());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn supported_triggers() {
         assert!(parse("").unwrap().is_none());
@@ -582,7 +648,7 @@ mod tests {
             exit 0
         "#,
         );
-        let result = sandbox::apply(&mut cmd, &dir, &work, &source, &[common]);
+        let result = sandbox::apply(&mut cmd, &dir, &work, Some(&source), &[common]);
         if sandbox::abi().is_ok() {
             result?;
             let out = cmd.output().await?;
@@ -765,14 +831,34 @@ pub(crate) mod sandbox {
         cmd: &mut Command,
         data: &Path,
         work: &Path,
-        script: &Path,
+        script: Option<&Path>,
         dirs: &[PathBuf],
     ) -> Result<()> {
         let version = abi()?;
         let rules = Rules::new(version)?;
         let program = Path::new(cmd.as_std().get_program());
         rules.allow(program, READ | EXEC)?;
-        rules.allow(script, READ)?;
+        if let Some(script) = script {
+            rules.allow(script, READ | EXEC)?;
+        }
+        let mut search = vec![data.join(crate::packages::venv()).join("bin")];
+        let shell = program.file_name().is_some_and(|p| p == "bash");
+        if shell {
+            for name in ["node", "python3", "java"] {
+                if let Ok(path) = runtime(name) {
+                    rules.allow(&path, READ | EXEC)?;
+                    search.push(path.parent().unwrap().to_owned());
+                }
+            }
+            for bin in ["/usr/bin", "/usr/local/bin"] {
+                let bin = Path::new(bin);
+                if bin.is_dir() {
+                    ensure!(!data.starts_with(bin), "数据目录与系统命令目录重叠");
+                    rules.allow(bin, READ | EXEC)?;
+                }
+            }
+        }
+        search.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
         rules.allow(work, WORK)?;
         for path in dirs {
             rules.allow(path, TREE)?;
@@ -789,6 +875,34 @@ pub(crate) mod sandbox {
             if path.is_dir() {
                 ensure!(!data.starts_with(path), "数据目录与系统运行库重叠");
                 rules.allow(path, TREE | EXEC)?;
+            }
+        }
+        if program
+            .file_name()
+            .is_some_and(|p| p == "java" || p == "bash")
+            && let Ok(java) = runtime("java")
+            && let Ok(real) = java.canonicalize()
+            && let Some(home) = real.parent().and_then(Path::parent)
+        {
+            for sub in ["lib", "conf"] {
+                let path = home.join(sub);
+                if path.is_dir() {
+                    ensure!(!data.starts_with(&path), "数据目录与 Java 运行库重叠");
+                    rules.allow(&path, TREE | EXEC)?;
+                }
+            }
+            if home.starts_with("/usr/lib/jvm")
+                && let Some((jdk, _)) = home
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|s| s.rsplit_once('-'))
+                && jdk.starts_with("java-")
+            {
+                let config = Path::new("/etc").join(jdk);
+                if config.is_dir() {
+                    ensure!(!data.starts_with(&config), "数据目录与 Java 配置目录重叠");
+                    rules.allow(&config, TREE)?;
+                }
             }
         }
         for name in [
@@ -823,6 +937,7 @@ pub(crate) mod sandbox {
                 rules.allow(&path, TREE | EXEC)?;
             }
         }
+        cmd.env("PATH", std::env::join_paths(search)?);
         let mut program = filter(version);
         // No allocation or locking is permitted between fork and exec.
         unsafe {

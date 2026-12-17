@@ -652,6 +652,30 @@ main {
   border-radius: 8px;
   font: 600 12px var(--mono);
 }
+.fileLabel.sh,
+.fileLabel.cmd {
+  color: var(--good);
+  background: var(--mint);
+}
+.fileLabel.bin,
+.fileLabel.jar {
+  color: var(--muted);
+  background: var(--soft);
+  border: 1px solid var(--line);
+}
+.command {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+#command {
+  font: 14px/1.6 var(--mono);
+  background: var(--soft);
+}
+#transfer {
+  color: var(--blue);
+  overflow-wrap: anywhere;
+}
 .scroll {
   overflow-x: auto;
 }

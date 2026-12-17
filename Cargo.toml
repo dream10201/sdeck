@@ -17,7 +17,7 @@ ring = "0.17"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "time", "sync", "net"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "fs", "io-util", "signal", "time", "sync", "net"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 

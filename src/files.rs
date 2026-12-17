@@ -1,11 +1,11 @@
 use crate::{
-    Api, App, auth,
+    Api, App, Error, auth,
     store::{Config, Task},
 };
 use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json,
-    body::Bytes,
+    body::{Body, Bytes, HttpBody},
     extract::{Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
@@ -15,14 +15,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Cursor, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    io::{self, Read, Seek, Write},
+    os::unix::fs::{FileExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
+use tokio::io::AsyncWriteExt;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-pub const MAX_ARCHIVE: usize = 32 * 1024 * 1024;
-const MAX_FILE: usize = 1024 * 1024;
+const MAX_FILE: u64 = 1024 * 1024 * 1024;
+const MAX_TOTAL: u64 = 2 * MAX_FILE;
+const MAX_ARCHIVE: u64 = MAX_TOTAL + 16 * 1024 * 1024;
+pub const MAX_TEXT: usize = 4 * 1024 * 1024;
+const CHUNK: usize = 64 * 1024;
 const MAX_ENTRIES: usize = 4096;
 
 pub fn validate(name: &str) -> Result<()> {
@@ -38,18 +43,6 @@ pub fn validate(name: &str) -> Result<()> {
     );
     Ok(())
 }
-pub fn script(name: &str) -> Result<()> {
-    validate(name)?;
-    ensure!(
-        matches!(
-            Path::new(name).extension().and_then(|e| e.to_str()),
-            Some("py" | "js" | "mjs" | "cjs")
-        ),
-        "仅支持 Python 和 Node.js 脚本"
-    );
-    Ok(())
-}
-
 pub fn resolve(root: &Path, name: &str) -> Result<PathBuf> {
     validate(name)?;
     let mut path = root.to_path_buf();
@@ -66,8 +59,7 @@ pub fn check_task(root: &Path, t: &Task) -> Result<()> {
         .into_iter()
         .filter(|s| !s.is_empty())
     {
-        script(name)?;
-        ensure!(resolve(root, name)?.is_file(), "找不到脚本 {name}");
+        ensure!(resolve(root, name)?.is_file(), "找不到任务文件 {name}");
     }
     for dir in &t.read_dirs {
         ensure!(resolve(root, dir)?.is_dir(), "找不到授权目录 {dir}");
@@ -116,13 +108,158 @@ pub struct Name {
     path: String,
 }
 
-fn content(path: &Path) -> Result<String> {
-    ensure!(
-        path.is_file() && path.metadata()?.len() <= MAX_FILE as u64,
-        "仅支持 1 MiB 以内的文本文件"
-    );
-    String::from_utf8(fs::read(path)?).context("文件不是 UTF-8 文本")
+fn content(path: &Path) -> Result<Option<String>> {
+    ensure!(path.is_file(), "文件不存在");
+    if path.metadata()?.len() > MAX_TEXT as u64 {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    if bytes
+        .iter()
+        .any(|&b| b < 32 && !matches!(b, b'\r' | b'\n' | b'\t' | 12))
+    {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
 }
+
+fn set_executable_mode(file: &fs::File) -> Result<()> {
+    let mut magic = [0; 4];
+    let n = file.read_at(&mut magic, 0)?;
+    if magic[..n].starts_with(b"#!") || &magic == b"\x7fELF" {
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+async fn receive(data: &Path, body: Body, limit: u64) -> Api<Staged> {
+    let too_large = || {
+        Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("上传超过 {} MiB", limit >> 20),
+        )
+    };
+    if body.size_hint().lower() > limit {
+        return Err(too_large());
+    }
+    let path = data.join(format!(".upload-{:x}", u128::from_ne_bytes(auth::random())));
+    let raw = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .await
+        .context("无法创建上传文件")?;
+    let staged = Staged(path);
+    let mut file = tokio::io::BufWriter::with_capacity(CHUNK, raw);
+    let mut stream = body.into_data_stream();
+    let mut size = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("上传中断")?;
+        size += chunk.len() as u64;
+        if size > limit {
+            return Err(too_large());
+        }
+        file.write_all(&chunk).await.context("上传写入失败")?;
+    }
+    file.flush().await.context("上传写入失败")?;
+    file.get_ref().sync_all().await.context("上传保存失败")?;
+    Ok(staged)
+}
+
+pub async fn upload(State(app): State<App>, Query(q): Query<Name>, body: Body) -> Api<StatusCode> {
+    let root = app.db.lock().unwrap().root.clone();
+    ensure_available(&resolve(&root, &q.path)?)?;
+    let staged = receive(&app.data, body, MAX_FILE).await?;
+    app.query(move |db| {
+        ensure!(db.root == root, "脚本目录已切换，请重新上传");
+        let dest = resolve(&root, &q.path)?;
+        ensure_available(&dest)?;
+        fs::create_dir_all(dest.parent().context("无效路径")?)?;
+        set_executable_mode(&fs::File::open(&staged.0)?)?;
+        fs::hard_link(&staged.0, &dest)?;
+        Ok(())
+    })
+    .await?;
+    app.changed();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn ensure_available(path: &Path) -> Result<()> {
+    ensure!(!path.try_exists()?, "文件已存在");
+    Ok(())
+}
+
+struct StreamWriter(tokio::sync::mpsc::Sender<io::Result<Bytes>>);
+
+impl Write for StreamWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let len = buf.len().min(CHUNK);
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(&buf[..len])))
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        Ok(len)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn stream_file(
+    write: impl FnOnce(&mut io::BufWriter<StreamWriter>) -> Result<()> + Send + 'static,
+) -> Body {
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    tokio::task::spawn_blocking(move || {
+        let mut writer = io::BufWriter::with_capacity(CHUNK, StreamWriter(tx));
+        if let Err(err) = write(&mut writer).and_then(|_| Ok(writer.flush()?)) {
+            let _ = writer.get_ref().0.blocking_send(Err(io::Error::other(err)));
+        }
+    });
+    Body::from_stream(ReceiverStream::new(rx))
+}
+
+pub async fn download(State(app): State<App>, Query(q): Query<Name>) -> Api<impl IntoResponse> {
+    let name = q
+        .path
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("%{b:02X}"))
+        .collect::<String>();
+    let mut src = app
+        .query(move |db| {
+            let path = resolve(&db.root, &q.path)?;
+            ensure!(path.is_file(), "文件不存在");
+            Ok(fs::File::open(path)?)
+        })
+        .await?;
+    let size = src.metadata().context("无法读取文件属性")?.len();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{name}"),
+            ),
+            (header::CONTENT_LENGTH, size.to_string()),
+        ],
+        stream_file(move |out| {
+            io::copy(&mut src, out)?;
+            Ok(())
+        }),
+    ))
+}
+
 pub fn hash(bytes: &[u8]) -> String {
     digest(&SHA256, bytes)
         .as_ref()
@@ -133,8 +270,12 @@ pub fn hash(bytes: &[u8]) -> String {
 
 pub async fn read(State(app): State<App>, Query(name): Query<Name>) -> Api {
     app.query(move |db| {
-        let text = content(&resolve(&db.root, &name.path)?)?;
-        Ok(Json(json!({"hash":hash(text.as_bytes()),"text":text})))
+        let path = resolve(&db.root, &name.path)?;
+        let size = path.metadata().context("无法读取文件")?.len();
+        Ok(Json(match content(&path)? {
+            Some(text) => json!({"size":size,"hash":hash(text.as_bytes()),"text":text}),
+            None => json!({"size":size,"text":null,"large":size>MAX_TEXT as u64}),
+        }))
     })
     .await
 }
@@ -160,31 +301,33 @@ pub enum Edit {
 }
 
 fn atomic_save(path: &Path, text: &str, expected: Option<String>) -> Result<()> {
-    ensure!(text.len() <= MAX_FILE, "文件超过 1 MiB");
+    ensure!(
+        text.len() <= MAX_TEXT && !text.contains('\0'),
+        "仅支持编辑 4 MiB 以内的文本"
+    );
     if let Some(expected) = expected {
         ensure!(
-            hash(content(path)?.as_bytes()) == expected,
+            hash(content(path)?.context("文件不支持在线编辑")?.as_bytes()) == expected,
             "文件已修改，请重新打开"
         );
     } else {
-        ensure!(!path.try_exists()?, "文件已存在")
+        ensure_available(path)?;
     }
     let parent = path.parent().context("无效路径")?;
     fs::create_dir_all(parent)?;
     let tmp = parent.join(format!(".sdeck-{:x}", u64::from_ne_bytes(auth::random())));
     let mut file = fs::OpenOptions::new()
         .create_new(true)
+        .read(true)
         .write(true)
         .mode(0o600)
         .open(&tmp)?;
-    let result = file
-        .write_all(text.as_bytes())
-        .and_then(|_| file.sync_all())
-        .and_then(|_| fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    Ok(result?)
+    let tmp = Staged(tmp);
+    file.write_all(text.as_bytes())?;
+    set_executable_mode(&file)?;
+    file.sync_all()?;
+    fs::rename(&tmp.0, path)?;
+    Ok(())
 }
 
 pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
@@ -251,8 +394,8 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
     Ok(Json(result))
 }
 
-fn archive(root: &Path, cfg: Option<&Config>) -> Result<Vec<u8>> {
-    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+fn archive(root: &Path, cfg: Option<&Config>, out: impl Write) -> Result<()> {
+    let mut zip = ZipWriter::new_stream(out);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let prefix = if let Some(cfg) = cfg {
         zip.start_file("config.json", opts)?;
@@ -267,16 +410,19 @@ fn archive(root: &Path, cfg: Option<&Config>) -> Result<Vec<u8>> {
         if name.ends_with('/') {
             zip.add_directory(dest, opts)?;
         } else {
-            let text = content(&resolve(root, &name)?)?;
-            total += text.len();
-            ensure!(total <= MAX_ARCHIVE - 2_000_000, "脚本总大小超过备份限制");
+            let mut source = fs::File::open(resolve(root, &name)?)?;
+            let size = source.metadata()?.len();
+            total += size;
+            ensure!(size <= MAX_FILE && total <= MAX_TOTAL, "文件超出备份限制");
             zip.start_file(dest, opts)?;
-            zip.write_all(text.as_bytes())?;
+            ensure!(
+                io::copy(&mut source, &mut zip)? == size,
+                "文件在备份时发生变化"
+            );
         }
     }
-    let bytes = zip.finish()?.into_inner();
-    ensure!(bytes.len() <= MAX_ARCHIVE, "压缩包过大");
-    Ok(bytes)
+    zip.finish()?.flush()?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -288,9 +434,6 @@ pub async fn backup(State(app): State<App>, Query(q): Query<Backup>) -> Api<impl
     let (root, cfg) = app
         .query(move |db| Ok((db.root.clone(), (!scripts).then(|| db.config.clone()))))
         .await?;
-    let bytes = tokio::task::spawn_blocking(move || archive(&root, cfg.as_ref()))
-        .await
-        .map_err(anyhow::Error::from)??;
     Ok((
         [
             (header::CONTENT_TYPE, "application/zip"),
@@ -299,14 +442,14 @@ pub async fn backup(State(app): State<App>, Query(q): Query<Backup>) -> Api<impl
                 "attachment; filename=sdeck.zip",
             ),
         ],
-        bytes,
+        stream_file(move |out| archive(&root, cfg.as_ref(), out)),
     ))
 }
 
-fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
-    let mut zip = ZipArchive::new(Cursor::new(bytes)).context("无法打开 ZIP")?;
-    ensure!(zip.len() <= MAX_ENTRIES + 1, "文件过多");
-    let mut budget = MAX_ARCHIVE;
+fn unpack(input: impl Read + Seek, dir: &Path, restore: bool) -> Result<Option<Config>> {
+    let mut zip = ZipArchive::new(input).context("无法打开 ZIP")?;
+    ensure!(zip.len() <= MAX_ENTRIES + usize::from(restore), "文件过多");
+    let mut budget = MAX_TOTAL;
     let mut cfg = None;
     for i in 0..zip.len() {
         let file = zip.by_index(i)?;
@@ -315,10 +458,19 @@ fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
             "压缩包路径无效"
         );
         let name = file.name()?.into_owned();
-        let config = restore && name == "config.json";
-        let limit = if config { 2_000_000 } else { MAX_FILE };
-        ensure!(file.size() <= budget.min(limit) as u64, "解压后文件过大");
-        let path = if restore && !config {
+        let size = file.size();
+        if restore && name == "config.json" {
+            ensure!(
+                size <= 2_000_000 && cfg.is_none() && !file.is_dir(),
+                "备份配置无效"
+            );
+            let mut bytes = Vec::new();
+            file.take(size + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 == size, "备份配置大小不匹配");
+            cfg = Some(serde_json::from_slice(&bytes)?);
+            continue;
+        }
+        let path = if restore {
             name.strip_prefix("scripts/").context("备份格式无效")?
         } else {
             &name
@@ -327,27 +479,21 @@ fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
             fs::create_dir_all(resolve(dir, path.trim_end_matches('/'))?)?;
             continue;
         }
-        let mut text = String::new();
-        file.take(limit as u64 + 1)
-            .read_to_string(&mut text)
-            .context("ZIP 中包含非文本或损坏的文件")?;
+        ensure!(size <= MAX_FILE.min(budget), "解压后文件过大");
+        budget -= size;
+        let dest = resolve(dir, path)?;
+        fs::create_dir_all(dest.parent().context("无效路径")?)?;
+        let mut out = fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(dest)?;
         ensure!(
-            text.len() <= limit && text.len() <= budget,
-            "解压后文件过大"
+            io::copy(&mut file.take(size + 1), &mut out)? == size,
+            "解压后文件大小不匹配"
         );
-        budget -= text.len();
-        if config {
-            ensure!(cfg.is_none(), "配置重复");
-            cfg = Some(serde_json::from_str(&text)?);
-        } else {
-            let dest = resolve(dir, path)?;
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(dest)?
-                .write_all(text.as_bytes())?;
-        }
+        set_executable_mode(&out)?;
     }
     if restore && cfg.is_none() {
         bail!("缺少 config.json")
@@ -355,55 +501,58 @@ fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
     Ok(cfg)
 }
 
-async fn import(app: App, bytes: Bytes, folder: Option<String>) -> Api<StatusCode> {
+async fn import(app: App, body: Body, folder: Option<String>) -> Api<StatusCode> {
+    if let Some(name) = &folder {
+        validate(name)?
+    }
+    let staged = receive(&app.data, body, MAX_ARCHIVE).await?;
     let temp = app
         .data
         .join(format!("scripts-{:x}", u64::from_ne_bytes(auth::random())));
-    let jobs = app.clone();
-    app.query(move |db| {
+    let restore = folder.is_none();
+    tokio::task::spawn_blocking(move || -> Result<()> {
         fs::create_dir(&temp)?;
-        let result = (|| {
-            let cfg = unpack(bytes, &temp, folder.is_none())?;
+        let result = (|| -> Result<()> {
+            let file = fs::File::open(&staged.0)?;
+            let cfg = unpack(io::BufReader::new(file), &temp, restore)?;
+            let mut db = app.db.lock().unwrap();
             if let Some(cfg) = cfg {
                 ensure!(
-                    jobs.jobs.lock().unwrap().is_empty(),
+                    app.jobs.lock().unwrap().is_empty(),
                     "请先停止正在执行的任务"
                 );
                 for task in &cfg.tasks {
                     check_task(&temp, task)?;
                 }
                 db.replace(cfg, temp.clone())?;
+                app.schedule.notify_one();
             } else {
-                let target = resolve(&db.root, &folder.unwrap())?;
+                let target = resolve(&db.root, &folder.context("缺少解压目录")?)?;
                 ensure!(!target.try_exists()?, "目录已存在");
                 fs::rename(&temp, target)?;
             }
+            app.changed();
             Ok(())
         })();
         if result.is_err() {
-            let _ = fs::remove_dir_all(temp);
+            let _ = fs::remove_dir_all(&temp);
         }
         result
     })
-    .await?;
-    app.schedule.notify_one();
-    app.changed();
+    .await
+    .map_err(anyhow::Error::from)??;
     Ok(StatusCode::NO_CONTENT)
 }
-pub async fn restore(State(app): State<App>, body: Bytes) -> Api<StatusCode> {
+pub async fn restore(State(app): State<App>, body: Body) -> Api<StatusCode> {
     import(app, body, None).await
 }
-pub async fn extract(
-    State(app): State<App>,
-    Query(q): Query<Name>,
-    body: Bytes,
-) -> Api<StatusCode> {
+pub async fn extract(State(app): State<App>, Query(q): Query<Name>, body: Body) -> Api<StatusCode> {
     import(app, body, Some(q.path)).await
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{io::Cursor, os::unix::fs::symlink};
 
     #[test]
     fn paths_are_confined() {
@@ -412,10 +561,16 @@ mod tests {
         ] {
             assert!(validate(path).is_err(), "{path}");
         }
-        for path in ["demo.py", "示例/main.js", "dir/mod.cjs", "x.mjs"] {
-            assert!(script(path).is_ok());
+        for path in [
+            "demo.py",
+            "示例/main.js",
+            "dir/run.sh",
+            "job.jar",
+            "app.bin",
+            "no_extension",
+        ] {
+            assert!(validate(path).is_ok());
         }
-        assert!(script("demo.txt").is_err());
     }
 
     #[test]
@@ -429,13 +584,47 @@ mod tests {
         atomic_save(&file, "first", None)?;
         assert!(atomic_save(&file, "second", None).is_err());
         assert!(atomic_save(&file, "stale", Some(hash(b"old"))).is_err());
-        assert_eq!(content(&file)?, "first");
-        let bytes = archive(&dir, Some(&Config::default()))?;
+        assert_eq!(content(&file)?.as_deref(), Some("first"));
+        let raw = [0x7f, b'E', b'L', b'F', 0, 255, 128, 2];
+        fs::write(dir.join("raw"), raw)?;
+        assert!(content(&dir.join("raw"))?.is_none());
+        let mut bytes = Vec::new();
+        archive(&dir, Some(&Config::default()), &mut bytes)?;
         let dst = dir.join("copy");
         fs::create_dir(&dst)?;
-        assert!(unpack(bytes.into(), &dst, true)?.is_some());
-        assert_eq!(content(&dst.join("ok.py"))?, "first");
+        assert!(unpack(Cursor::new(bytes), &dst, true)?.is_some());
+        assert_eq!(content(&dst.join("ok.py"))?.as_deref(), Some("first"));
+        assert_eq!(fs::read(dst.join("raw"))?, raw);
+        assert_eq!(
+            fs::metadata(dst.join("raw"))?.permissions().mode() & 0o700,
+            0o700
+        );
         fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uploads_are_bounded_and_cleaned_up() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir(&dir)?;
+        let raw = vec![0xff; CHUNK + 1];
+        let staged = receive(&dir, Body::from(raw.clone()), MAX_FILE)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.1))?;
+        assert_eq!(fs::read(&staged.0)?, raw);
+        drop(staged);
+        let stream = tokio_stream::iter([
+            Ok::<_, io::Error>(Bytes::from_static(b"first")),
+            Ok(Bytes::from_static(b"second")),
+        ]);
+        let result = receive(&dir, Body::from_stream(stream), 5).await;
+        assert!(matches!(
+            result,
+            Err(Error(StatusCode::PAYLOAD_TOO_LARGE, _))
+        ));
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        fs::remove_dir(dir)?;
         Ok(())
     }
 
@@ -444,14 +633,7 @@ mod tests {
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         zip.start_file("../outside", SimpleFileOptions::default())?;
         zip.write_all(b"test")?;
-        assert!(
-            unpack(
-                zip.finish()?.into_inner().into(),
-                Path::new("missing"),
-                false
-            )
-            .is_err()
-        );
+        assert!(unpack(zip.finish()?, Path::new("missing"), false).is_err());
         Ok(())
     }
 }

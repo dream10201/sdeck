@@ -153,17 +153,17 @@ fn router(app: App) -> Router {
                 .post(store::read_messages)
                 .delete(store::clear_messages),
         )
-        .route("/files", get(files::list).post(files::edit))
-        .route("/file", get(files::read))
+        .route(
+            "/files",
+            get(files::list)
+                .post(files::edit)
+                .layer(DefaultBodyLimit::max(files::MAX_TEXT * 6 + 4096)),
+        )
+        .route("/file", get(files::read).put(files::upload))
+        .route("/download", get(files::download))
         .route("/backup", get(files::backup))
-        .route(
-            "/restore",
-            post(files::restore).layer(DefaultBodyLimit::max(files::MAX_ARCHIVE)),
-        )
-        .route(
-            "/extract",
-            post(files::extract).layer(DefaultBodyLimit::max(files::MAX_ARCHIVE)),
-        )
+        .route("/restore", post(files::restore))
+        .route("/extract", post(files::extract))
         .route("/packages", get(packages::list).post(packages::change))
         .route("/packages/system", post(packages::apply_system))
         .route("/run/{id}", post(jobs::run))

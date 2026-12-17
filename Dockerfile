@@ -12,7 +12,7 @@ LABEL org.opencontainers.image.source="https://github.com/dream10201/sdeck" \
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates libatomic1 libstdc++6 tini tzdata \
+        bash ca-certificates libatomic1 libstdc++6 tini tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \

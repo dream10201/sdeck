@@ -27,7 +27,10 @@ use std::{
 pub struct Task {
     pub id: String,
     pub name: String,
+    #[serde(default)]
     pub path: String,
+    #[serde(default)]
+    pub command: String,
     pub cron: String,
     pub enabled: bool,
     pub parallel: bool,
@@ -167,6 +170,9 @@ impl Config {
                 identifier(&t.id)
                     && !t.name.trim().is_empty()
                     && t.name.len() <= 256
+                    && (!t.path.is_empty() || !t.command.trim().is_empty())
+                    && t.command.len() <= 16384
+                    && !t.command.contains('\0')
                     && t.timeout <= 604800
                     && t.retries <= 20
                     && t.interval <= 86400
@@ -182,10 +188,9 @@ impl Config {
             );
             for p in [&t.path, &t.before, &t.after] {
                 if !p.is_empty() {
-                    files::script(p)?;
+                    files::validate(p)?;
                 }
             }
-            files::script(&t.path)?;
             ensure!(
                 t.read_dirs.len() <= 128 && unique(t.read_dirs.iter().map(String::as_str)),
                 "只读目录重复或过多"

@@ -1,6 +1,6 @@
 # SDeck
 
-Rust 脚本调度面板，支持 Node.js 和 Python。基于 [Baihu Panel 白虎面板](https://github.com/engigu/baihu-panel) 重构。Copyright 2025 engigu。
+Rust 任务调度面板，支持脚本、Linux 可执行文件、JAR 和自定义命令。基于 [Baihu Panel 白虎面板](https://github.com/engigu/baihu-panel) 重构。Copyright 2025 engigu。
 
 ## 容器
 
@@ -19,6 +19,22 @@ docker run -d --name sdeck --restart unless-stopped \
 在「语言与依赖 → 系统库」中填写 Debian 包名，每行一个。保存时立即安装，启动时自动补装缺失的包。清单随配置持久化，软件包由 APT 安装到容器系统。移出清单不会卸载软件包。
 
 系统库安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。默认容器用户为 UID 1000。
+
+## 运行命令
+
+选择任务文件后自动填入命令，也可直接填写非交互式 Bash 命令。自定义命令中，`"$SDECK_FILE"` 表示所选文件的绝对路径，`"$@"` 表示逐行填写的任务参数。不绑定文件时 `SDECK_FILE` 为空。
+
+| 文件 | 默认运行方式 |
+| --- | --- |
+| `.py` | `python3 -u -B "$SDECK_FILE" "$@"` |
+| `.js`、`.mjs`、`.cjs` | `node "$SDECK_FILE" "$@"` |
+| `.sh`、`.bash` | `bash "$SDECK_FILE" "$@"` |
+| `.jar` | `java -jar "$SDECK_FILE" "$@"` |
+| 其他文件 | `"$SDECK_FILE" "$@"` |
+
+镜像内置 Bash、Node.js 和 Python。JAR 需要 Java 运行环境，可在系统库中安装 `default-jre-headless`。Linux 程序需匹配容器架构和运行库，文件所在挂载点须允许执行。
+
+上传支持任意文件类型，单文件上限 1 GiB。ELF 和带 `#!` 首行的文件自动获得所有者执行权限。4 MiB 以内的 UTF-8 文本可在线编辑。ZIP 解压和备份的文件总量上限为 2 GiB。
 
 ## OAuth 2.0
 
@@ -79,13 +95,13 @@ TZ=Asia/Shanghai
 - `/data` 包含 SQLite 数据库、脚本、任务工作区、语言依赖和加密密钥。当前配置格式需要全新数据库。
 - 执行记录和输出默认存放在 `/dev/shm` 的 tmpfs 中，容器重启后清空。日志库按条数和 24 MiB 容量清理最旧的已结束记录，运行中的记录保留。`SDECK_LOG_DIR` 可指定其他日志目录。
 - 登录、调度和通知消息保存在 `/data/sdeck.db`。
-- 面板 ZIP 备份包含配置和 UTF-8 脚本文件，不包含密钥、历史、任务工作区和依赖。跨实例恢复加密数据需要原 `/data/key`。
+- 面板 ZIP 备份包含配置和所有任务文件，不包含密钥、历史、任务工作区和依赖。跨实例恢复加密数据需要原 `/data/key`。
 - SDeck 使用独立数据格式，不直接读取白虎面板数据库或备份。
 - Cron 支持五段和含秒的六段表达式。超时、重试间隔和随机延迟的单位为秒。
 
 ## 本地运行
 
-Linux，Rust、Node.js、npm、Python 3 和 venv。配置同上，`SDECK_LISTEN` 默认为 `127.0.0.1:8052`，`SDECK_DATA` 默认为 `./data`。
+Linux，Rust、Bash、Node.js、npm、Python 3 和 venv。配置同上，`SDECK_LISTEN` 默认为 `127.0.0.1:8052`，`SDECK_DATA` 默认为 `./data`。
 
 ```sh
 cargo test --locked
