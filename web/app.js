@@ -382,7 +382,7 @@ function records(data) {
   return (
     title(
       labels[page],
-      logs ? '查看运行结果与实时输出。' : '登录、调度和通知记录。',
+      logs ? '执行记录与输出默认保存在 tmpfs，超过 24 MiB 时清理旧记录，容器重启后清空。' : '登录、调度和通知记录。',
       (logs ? '' : btn('read', '全部已读')) + btn('clear', '清空记录', '', 'danger', 'delete'),
     ) +
     `<section class="panel">${toolbar(extra, logs ? '搜索任务名称…' : '搜索消息…') + rows + pages(null, data.more)}</section>`

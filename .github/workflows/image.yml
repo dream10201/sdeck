@@ -55,6 +55,7 @@ jobs:
             "$IMAGE:$TAG"
           curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8052/api/v1/ping | grep pong
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8052/api/state)" = 401
+          docker exec sdeck sh -c 'test -s /dev/shm/sdeck-*/runs.db'
           docker exec sdeck node --version
           docker exec sdeck python3 --version
           docker stop sdeck

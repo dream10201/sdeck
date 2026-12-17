@@ -1,5 +1,5 @@
 use crate::{Api, App, auth, files, jobs};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
     Extension, Json,
     body::Bytes,
@@ -18,7 +18,7 @@ use std::{
     collections::HashSet,
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -261,20 +261,43 @@ impl Cipher {
     }
 }
 
+const HISTORY_BYTES: i64 = 24 * 1024 * 1024;
+
 impl Store {
-    pub fn open(data: &Path) -> Result<Self> {
-        let sql = Connection::open(data.join("sdeck.db"))?;
-        sql.execute_batch("PRAGMA journal_mode=WAL;
+    pub fn open(data: &Path, logs: &Path) -> Result<Self> {
+        let path = data.join("sdeck.db");
+        let sql = Connection::open(&path)?;
+        let meta = path.metadata()?;
+        let dir = logs.join(format!("sdeck-{}-{}", meta.dev(), meta.ino()));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dir)
+            .with_context(|| format!("无法创建日志目录 {}", dir.display()))?;
+        let info = dir.symlink_metadata()?;
+        ensure!(
+            info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o077 == 0,
+            "日志目录必须由当前用户独占"
+        );
+        sql.execute(
+            "ATTACH DATABASE ? AS logs",
+            [dir.join("runs.db").to_str().context("日志路径不是 UTF-8")?],
+        )?;
+        sql.execute_batch("PRAGMA main.journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA trusted_schema=OFF;
+            PRAGMA temp_store=MEMORY;
             PRAGMA cache_size=-1024;
+            PRAGMA logs.journal_mode=DELETE;
+            PRAGMA logs.auto_vacuum=FULL;
+            PRAGMA logs.cache_size=-512;
             CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, body TEXT NOT NULL, root TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,name TEXT,started INTEGER,
-                duration INTEGER,status TEXT,source TEXT,output BLOB);
-            CREATE INDEX IF NOT EXISTS by_task ON runs(task,id);
-            CREATE INDEX IF NOT EXISTS running ON runs(task) WHERE status='running';
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, created INTEGER, kind TEXT, body TEXT, seen INTEGER DEFAULT 0);
-            UPDATE runs SET status='interrupted' WHERE status='running';")?;
+            CREATE TABLE IF NOT EXISTS logs.runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,name TEXT,started INTEGER,
+                duration INTEGER,status TEXT,source TEXT,output BLOB);
+            CREATE INDEX IF NOT EXISTS logs.by_task ON runs(task,id);
+            CREATE INDEX IF NOT EXISTS logs.running ON runs(task) WHERE status='running';
+            UPDATE logs.runs SET status='interrupted' WHERE status='running';")?;
         let row: Option<(String, String)> = sql
             .query_row("SELECT body,root FROM config WHERE id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -359,6 +382,37 @@ impl Store {
         }
         self.replace(cfg, self.root.clone())
     }
+    pub fn finish_run(
+        &mut self,
+        id: i64,
+        task: &Task,
+        ms: i64,
+        status: &str,
+        output: &[u8],
+    ) -> Result<()> {
+        let mut save = |output: Option<&[u8]>| -> rusqlite::Result<()> {
+            let tx = self.sql.transaction()?;
+            tx.execute(
+                "UPDATE logs.runs SET duration=?,status=?,output=? WHERE id=?",
+                (ms, status, output, id),
+            )?;
+            if task.keep > 0 {
+                tx.execute(
+                    "DELETE FROM logs.runs WHERE task=?1 AND status!='running' AND id<=(
+                        SELECT id FROM logs.runs WHERE task=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                    (&task.id, task.keep),
+                )?;
+            }
+            trim(&tx, &self.config)?;
+            tx.commit()
+        };
+        match save(Some(output)) {
+            Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) => save(None)?,
+            result => result?,
+        }
+        Ok(())
+    }
+
     pub fn message(&mut self, kind: &str, body: &str) -> Result<()> {
         let tx = self.sql.transaction()?;
         tx.execute(
@@ -371,8 +425,29 @@ impl Store {
     }
 }
 
-pub fn trim(sql: &Connection, cfg: &Config) -> Result<()> {
-    sql.execute("DELETE FROM runs WHERE id <= (SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET ?) AND status!='running'",[cfg.history_limit])?;
+fn trim(sql: &Connection, cfg: &Config) -> rusqlite::Result<()> {
+    sql.execute(
+        "DELETE FROM logs.runs WHERE id <= (SELECT id FROM logs.runs ORDER BY id DESC LIMIT 1 OFFSET ?) AND status!='running'",
+        [cfg.history_limit],
+    )?;
+    trim_bytes(sql, HISTORY_BYTES)
+}
+
+fn trim_bytes(sql: &Connection, bytes: i64) -> rusqlite::Result<()> {
+    let read = |pragma| {
+        sql.prepare_cached(pragma)?
+            .query_row([], |row| row.get::<_, i64>(0))
+    };
+    let limit = bytes / read("PRAGMA logs.page_size")?;
+    while read("PRAGMA logs.page_count")? - read("PRAGMA logs.freelist_count")? > limit {
+        let deleted = sql.execute(
+            "DELETE FROM logs.runs WHERE id=(SELECT min(id) FROM logs.runs WHERE status!='running')",
+            [],
+        )?;
+        if deleted == 0 {
+            break;
+        }
+    }
     Ok(())
 }
 
@@ -411,20 +486,20 @@ pub async fn state(
                 next.insert(task.id.clone(),json!(n.timestamp()));
             }
         }
-        let mut last=db.sql.prepare_cached("SELECT task,id,started,status,duration FROM runs WHERE id IN (SELECT max(id) FROM runs GROUP BY task)")?;
+        let mut last=db.sql.prepare_cached("SELECT task,id,started,status,duration FROM logs.runs WHERE id IN (SELECT max(id) FROM logs.runs GROUP BY task)")?;
         let last=last.query_map([],|r|Ok((r.get::<_,String>(0)?,json!({"id":r.get::<_,i64>(1)?,"started":r.get::<_,i64>(2)?,
             "status":r.get::<_,String>(3)?,"duration":r.get::<_,i64>(4)?}))))?.collect::<rusqlite::Result<serde_json::Map<_,_>>>()?;
         let stats=db.sql.query_row("SELECT count(*),count(*) FILTER(WHERE status='success'),count(*) FILTER(WHERE status IN ('failure','timeout','interrupted')),
-            (SELECT count(*) FROM messages WHERE seen=0) FROM runs WHERE started>=unixepoch()-86400",[],|r|Ok(json!({
+            (SELECT count(*) FROM messages WHERE seen=0) FROM logs.runs WHERE started>=unixepoch()-86400",[],|r|Ok(json!({
             "total":r.get::<_,i64>(0)?,"success":r.get::<_,i64>(1)?,"failed":r.get::<_,i64>(2)?,"unread":r.get::<_,i64>(3)?
         })))?;
-        let mut bins=db.sql.prepare_cached("SELECT (unixepoch()-started)/3600, count(*),count(*) FILTER(WHERE status='success') FROM runs WHERE started>unixepoch()-86400 GROUP BY 1")?;
+        let mut bins=db.sql.prepare_cached("SELECT (unixepoch()-started)/3600, count(*),count(*) FILTER(WHERE status='success') FROM logs.runs WHERE started>unixepoch()-86400 GROUP BY 1")?;
         let mut trend=[[0u32;2];24];
         for result in bins.query_map([], |r|Ok((r.get::<_,i64>(0)?,[r.get::<_,u32>(1)?,r.get::<_,u32>(2)?])))? {
             let (i,counts)=result?;
             if (0..24).contains(&i){trend[23-i as usize]=counts;}
         }
-        let mut running=db.sql.prepare_cached("SELECT id,task FROM runs WHERE status='running'")?;
+        let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
@@ -465,7 +540,7 @@ pub async fn history(State(app): State<App>, Query(f): Query<Filter>) -> Api {
     app.query(move |db|{
         let size=db.config.page_size;
         let offset=f.page.saturating_mul(size);
-        let mut sql=db.sql.prepare_cached("SELECT id,task,name,started,duration,status,source FROM runs
+        let mut sql=db.sql.prepare_cached("SELECT id,task,name,started,duration,status,source FROM logs.runs
             WHERE (?1='' OR instr(lower(name),lower(?1))) AND (?2='' OR status=?2) AND (?3='' OR task=?3)
             ORDER BY id DESC LIMIT ?4 OFFSET ?5")?;
         let mut rows=sql.query_map(params![f.q,f.status,f.task,size+1,offset],|r|Ok(json!({
@@ -501,7 +576,7 @@ pub async fn clear_messages(State(app): State<App>) -> Api<StatusCode> {
     change(app, "DELETE FROM messages").await
 }
 pub async fn clear(State(app): State<App>) -> Api<StatusCode> {
-    change(app, "DELETE FROM runs WHERE status!='running'").await
+    change(app, "DELETE FROM logs.runs WHERE status!='running'").await
 }
 #[cfg(test)]
 mod tests {
@@ -521,11 +596,60 @@ mod tests {
     }
 
     #[test]
+    fn byte_limit_preserves_running_and_newest_records() -> Result<()> {
+        let sql = Connection::open_in_memory()?;
+        sql.execute_batch("ATTACH ':memory:' AS logs;
+            CREATE TABLE logs.runs(id INTEGER PRIMARY KEY, status TEXT, output BLOB);
+            INSERT INTO logs.runs(status,output) VALUES ('running',NULL),('success',zeroblob(65536)),('failure',zeroblob(65536));")?;
+        trim_bytes(&sql, 100 * 1024)?;
+        let kept: String = sql.query_row(
+            "SELECT group_concat(id ORDER BY id) FROM logs.runs",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(kept, "1,3");
+        Ok(())
+    }
+
+    #[test]
+    fn log_reset_preserves_config_messages_and_legacy_records() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let logs = dir.join("tmpfs");
+        fs::create_dir(&dir)?;
+        let mut db = Store::open(&dir, &logs)?;
+        db.sql.execute_batch(
+            "CREATE TABLE main.runs(id INTEGER PRIMARY KEY);
+            INSERT INTO main.runs VALUES(7);
+            INSERT INTO logs.runs(status) VALUES('success');",
+        )?;
+        db.message("登录", "test")?;
+        db.update(
+            Config {
+                page_size: 30,
+                ..Config::default()
+            },
+            db.revision,
+        )?;
+        drop(db);
+        fs::remove_dir_all(&logs)?;
+        let db = Store::open(&dir, &logs)?;
+        assert_eq!(db.config.page_size, 30);
+        let counts:(i64,i64,i64)=db.sql.query_row(
+            "SELECT (SELECT count(*) FROM logs.runs),(SELECT id FROM main.runs),(SELECT count(*) FROM messages)",
+            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        assert_eq!(counts, (0, 7, 1));
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn changes_are_atomic_and_old_revisions_fail() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
         fs::create_dir(&dir)?;
-        let mut db = Store::open(&dir)?;
+        let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
         let mut config = db.config.clone();
         config.tags.push("daily".into());
         let old = db.revision;
@@ -534,13 +658,13 @@ mod tests {
         config.tags.push("daily".into());
         assert!(db.update(config, db.revision).is_err());
         db.sql
-            .execute("INSERT INTO runs(status) VALUES('running')", [])?;
+            .execute("INSERT INTO logs.runs(status) VALUES('running')", [])?;
         drop(db);
-        let db = Store::open(&dir)?;
+        let db = Store::open(&dir, &dir.join("tmpfs"))?;
         assert_eq!(db.config.tags, ["daily"]);
         let status: String = db
             .sql
-            .query_row("SELECT status FROM runs", [], |r| r.get(0))?;
+            .query_row("SELECT status FROM logs.runs", [], |r| r.get(0))?;
         assert_eq!(status, "interrupted");
         drop(db);
         fs::remove_dir_all(dir)?;

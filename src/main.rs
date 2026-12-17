@@ -218,6 +218,7 @@ async fn main() -> Result<()> {
     let data = PathBuf::from(env::var_os("SDECK_DATA").unwrap_or_else(|| "data".into()));
     fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
+    let logs = PathBuf::from(env::var_os("SDECK_LOG_DIR").unwrap_or_else(|| "/dev/shm".into()));
     let lock = fs::File::create(data.join(".lock"))?;
     lock.try_lock().context("已有实例正在使用该目录")?;
     let app = Arc::new(Panel {
@@ -227,7 +228,7 @@ async fn main() -> Result<()> {
             .redirect(reqwest::redirect::Policy::none())
             .user_agent("sdeck")
             .build()?,
-        db: Mutex::new(store::Store::open(&data)?),
+        db: Mutex::new(store::Store::open(&data, &logs)?),
         data,
         jobs: Mutex::default(),
         schedule: Notify::new(),

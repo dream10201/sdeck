@@ -1,6 +1,6 @@
 use crate::{
     Api, App, Error, auth, files,
-    store::{self, Channel, Task},
+    store::{Channel, Task},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use axum::{
@@ -138,7 +138,7 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
         ensure!(task.enabled || source=="手动","任务已停用");
         files::check_task(&db.root,&task)?;
         if !task.parallel {
-            let busy:bool=db.sql.query_row("SELECT EXISTS(SELECT 1 FROM runs WHERE task=? AND status='running')",[&id],|r|r.get(0))?;
+            let busy:bool=db.sql.query_row("SELECT EXISTS(SELECT 1 FROM logs.runs WHERE task=? AND status='running')",[&id],|r|r.get(0))?;
             ensure!(!busy,"{} 正在执行",task.name);
         }
         let mut env=vec![];
@@ -154,7 +154,7 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
         secrets.sort_by_key(|s|std::cmp::Reverse(s.len()));
         let mut jobs=handle.jobs.lock().unwrap();
         ensure!(jobs.len()<16,"已有 16 个任务运行中");
-        db.sql.execute("INSERT INTO runs(task,name,started,duration,status,source) VALUES(?,?,unixepoch(),0,'running',?)",(&id,&task.name,source))?;
+        db.sql.execute("INSERT INTO logs.runs(task,name,started,duration,status,source) VALUES(?,?,unixepoch(),0,'running',?)",(&id,&task.name,source))?;
         let rid=db.sql.last_insert_rowid();
         let (cancel,stop)=watch::channel(false);
         let (progress,rx)=watch::channel(false);
@@ -198,12 +198,16 @@ pub async fn output(
             .query(move |db| {
                 let bytes: Option<Vec<u8>> =
                     db.sql
-                        .query_row("SELECT output FROM runs WHERE id=?", [id], |r| r.get(0))?;
+                        .query_row("SELECT output FROM logs.runs WHERE id=?", [id], |r| {
+                            r.get(0)
+                        })?;
                 let mut text = String::new();
                 if let Some(blob) = bytes {
                     ZlibDecoder::new(&blob[..])
                         .take((MAX_LOG + 1024) as u64)
                         .read_to_string(&mut text)?;
+                } else {
+                    text.push_str("[执行输出未保存]");
                 }
                 Ok(text)
             })
@@ -432,29 +436,37 @@ async fn finish(app: App, id: i64, exec: Execution, mut stop: watch::Receiver<bo
     drop(exec.progress);
     let text = exec.output.clone();
     let task = exec.task.clone();
-    let result=app.query(move|db|{
-        let mut encoder=ZlibEncoder::new(Vec::new(),Compression::fast());
-        let log=text.lock().unwrap();
-        encoder.write_all(log.as_bytes())?;
-        let blob=encoder.finish()?;
-        let tx=db.sql.transaction()?;
-        tx.execute("UPDATE runs SET duration=?,status=?,output=? WHERE id=?",(ms,status,blob,id))?;
-        if task.keep>0 {
-            tx.execute("DELETE FROM runs WHERE task=?1 AND status!='running' AND id<=(SELECT id FROM runs WHERE task=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",(&task.id,task.keep))?;
-        }
-        store::trim(&tx,&db.config)?;
-        tx.commit()?;
-        let mut notices=vec![];
-        for ch in db.config.channels.iter().filter(|ch|ch.enabled &&
-            (ch.trigger=="all" || (ch.trigger=="success")== (status=="success"))
-            && (ch.tasks.is_empty() || ch.tasks.contains(&task.id)) && log.contains(&ch.filter)){
-            let url=db.key.open(&format!("url:{}",ch.id),ch.url.as_deref().unwrap())?;
-            let body=ch.template.replace("{name}",&task.name).replace("{status}",status).replace("{duration}",&ms.to_string())
-                .replace("{log}",&log[..log.floor_char_boundary(3000.min(log.len()))]);
-            notices.push((ch.clone(),url,body));
-        }
-        Ok(notices)
-    }).await;
+    let result = app
+        .query(move |db| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            let log = text.lock().unwrap();
+            encoder.write_all(log.as_bytes())?;
+            let blob = encoder.finish()?;
+            db.finish_run(id, &task, ms, status, &blob)?;
+            let mut notices = vec![];
+            for ch in db.config.channels.iter().filter(|ch| {
+                ch.enabled
+                    && (ch.trigger == "all" || (ch.trigger == "success") == (status == "success"))
+                    && (ch.tasks.is_empty() || ch.tasks.contains(&task.id))
+                    && log.contains(&ch.filter)
+            }) {
+                let url = db
+                    .key
+                    .open(&format!("url:{}", ch.id), ch.url.as_deref().unwrap())?;
+                let body = ch
+                    .template
+                    .replace("{name}", &task.name)
+                    .replace("{status}", status)
+                    .replace("{duration}", &ms.to_string())
+                    .replace(
+                        "{log}",
+                        &log[..log.floor_char_boundary(3000.min(log.len()))],
+                    );
+                notices.push((ch.clone(), url, body));
+            }
+            Ok(notices)
+        })
+        .await;
     app.jobs.lock().unwrap().remove(&id);
     app.changed();
     match result {
