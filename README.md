@@ -21,7 +21,7 @@ docker run -d --name sdeck --restart unless-stopped \
 - 系统库每行填写一个 Debian 包名。APT 安装需要可写的容器根文件系统、root 用户（`--user 0:0`）和 APT 所需的权限。移出清单不会卸载软件包。
 - 安装脚本及其调用的程序继承 SDeck 进程的权限，不受任务沙箱限制，可读写面板数据库和密钥。容器以 root 运行时，安装脚本也以 root 运行。仅使用可信脚本和依赖。恢复备份会清除脚本的确认状态。标记为「待确认」的脚本需在「启动安装」中确认后才会执行。
 - 脚本使用 Bash 的 `-e -o pipefail`，工作目录为 `/data/browsers`，`HOME` 为 `/data`。启动时清空继承的环境变量，优先使用 Python 虚拟环境和 `node_modules/.bin` 中的命令。面板变量不注入安装脚本。
-- 安装 Python 或 Node.js 的 `playwright` 包后，可用 `playwright install chromium` 安装浏览器。具备 APT 安装权限时，`playwright install --with-deps chromium` 可同时安装系统依赖。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`，任务对该目录只有读取和执行权限。隔离环境中启动无头 Chromium 时传入 `--no-zygote` 和 `--in-process-gpu`。
+- 安装 Python 或 Node.js 的 `playwright` 包后，可用 `playwright install chromium` 安装浏览器。具备 APT 安装权限时，`playwright install --with-deps chromium` 可同时安装系统依赖。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`，任务对该目录只有读取和执行权限。
 
 ## 运行命令
 
@@ -93,6 +93,7 @@ TZ=Asia/Shanghai
 - 脚本根目录下的文件默认只授权文件自身。根目录脚本和纯命令默认从任务独立工作区 `/data/work/<任务 ID>` 运行。
 - 工作子目录选填，相对于任务独立工作区，填写后覆盖默认工作目录。前置、主脚本和后置脚本共享工作区和变量授权，`HOME` 和 `TMPDIR` 指向工作区。
 - 额外只读目录的授权包含所有子目录，已有的读写权限不受影响。脚本目录内生成的文件随脚本一起备份。
+- 任务可列出 `/proc` 下的目录项，包括进程 ID。沙箱禁止读取 `environ`、`cmdline` 和 `maps` 等进程文件。
 - 新建和复制任务默认不授予面板变量。按标签或名称筛选后可以批量勾选。每条变量独立授权，新增同名项或更改标签不会扩大授权范围。
 - 同名变量只合并任务已选且启用的项。按环境变量列表顺序用 `&` 连接，保留重复值。单项直接使用原值，没有符合条件的项则不注入。
 - 变量值加密存储，不回显。编辑时留空保留原值。日志遮盖已注入变量的原值。

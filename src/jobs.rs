@@ -709,9 +709,11 @@ mod tests {
             read installed < "$PLAYWRIGHT_BROWSERS_PATH/browser"
             [ "$installed" = ready ]
             echo "$own $shared" > result
-            for f in ../other ../key ../sdeck.db; do
-                if read denied < "$f"; then exit 1; fi
-                if /bin/sh -c 'read denied < "$1"' child "$f"; then exit 2; fi
+            set -- /proc/self/fd/*
+            [ -L "$1" ]
+            for f in ../other ../key ../sdeck.db /proc/self/environ /proc/self/cmdline /proc/self/maps; do
+                if true < "$f"; then exit 1; fi
+                if /bin/sh -c 'true < "$1"' child "$f"; then exit 2; fi
             done
             for f in ../script ../common/input ../other ../browsers/browser; do
                 if echo bad > "$f"; then exit 3; fi
@@ -755,7 +757,8 @@ pub(crate) mod sandbox {
     const EXEC: u64 = 1;
     const WRITE: u64 = 1 << 1;
     const READ: u64 = 1 << 2;
-    const TREE: u64 = READ | (1 << 3);
+    const READ_DIR: u64 = 1 << 3;
+    const TREE: u64 = READ | READ_DIR;
     const TRUNCATE: u64 = 1 << 14;
     const WORK: u64 =
         TREE | WRITE | TRUNCATE | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 13);
@@ -1020,6 +1023,7 @@ pub(crate) mod sandbox {
                 rules.allow(path, READ)?;
             }
         }
+        rules.allow(Path::new("/proc"), READ_DIR)?;
         rules.allow(Path::new("/dev/null"), READ | WRITE)?;
         let manifest = data.join("package.json");
         if manifest.is_file() {
