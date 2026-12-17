@@ -1,0 +1,27 @@
+[package]
+name = "sdeck"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+chrono = "0.4"
+croner = "5"
+flate2 = "1"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "signal", "time", "sync", "net"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

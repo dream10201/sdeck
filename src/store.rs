@@ -1,0 +1,549 @@
+use crate::{Api, App, auth, files, jobs};
+use anyhow::{Result, anyhow, ensure};
+use axum::{
+    Extension, Json,
+    body::Bytes,
+    extract::{Query, State},
+    http::StatusCode,
+    http::header,
+    response::IntoResponse,
+};
+use base64::{Engine, engine::general_purpose::STANDARD as B64};
+use chrono::Local;
+use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub cron: String,
+    pub enabled: bool,
+    pub parallel: bool,
+    pub pinned: bool,
+    pub note: String,
+    pub timeout: u64,
+    pub retries: u32,
+    pub interval: u64,
+    pub jitter: u64,
+    pub tags: Vec<String>,
+    pub args: Vec<String>,
+    pub vars: Vec<String>,
+    pub all_vars: bool,
+    pub before: String,
+    pub after: String,
+    pub cwd: String,
+    pub keep: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Variable {
+    pub name: String,
+    pub value: Option<String>,
+    pub secret: bool,
+    pub enabled: bool,
+    pub note: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Channel {
+    pub id: String,
+    pub name: String,
+    pub url: Option<String>,
+    pub kind: String,
+    pub enabled: bool,
+    pub trigger: String,
+    pub tasks: Vec<String>,
+    pub filter: String,
+    pub target: String,
+    pub template: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub tasks: Vec<Task>,
+    pub variables: Vec<Variable>,
+    pub tags: Vec<String>,
+    pub channels: Vec<Channel>,
+    pub session_hours: u64,
+    pub page_size: u32,
+    pub history_limit: u32,
+    pub message_limit: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            tasks: vec![],
+            variables: vec![],
+            tags: vec![],
+            channels: vec![],
+            session_hours: 168,
+            page_size: 20,
+            history_limit: 10000,
+            message_limit: 500,
+        }
+    }
+}
+
+fn identifier(v: &str) -> bool {
+    !v.is_empty()
+        && v.len() <= 64
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn unique<'a>(items: impl Iterator<Item = &'a str>) -> bool {
+    let mut names = HashSet::new();
+    items
+        .into_iter()
+        .all(|s| !s.trim().is_empty() && s.trim() == s && s.len() <= 128 && names.insert(s))
+}
+
+impl Config {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            (1..=8760).contains(&self.session_hours)
+                && (5..=200).contains(&self.page_size)
+                && (1..=100000).contains(&self.history_limit)
+                && (1..=10000).contains(&self.message_limit),
+            "设置值超出范围"
+        );
+        ensure!(
+            unique(self.tasks.iter().map(|t| t.id.as_str()))
+                && unique(self.variables.iter().map(|v| v.name.as_str()))
+                && unique(self.tags.iter().map(String::as_str))
+                && unique(self.channels.iter().map(|c| c.id.as_str())),
+            "名称或 ID 重复、为空或过长"
+        );
+        let tags = |ts: &[String]| ts.iter().all(|s| self.tags.contains(s));
+        for v in &self.variables {
+            ensure!(
+                identifier(&v.name)
+                    && !v.name.contains('-')
+                    && !v.name.starts_with(|c: char| c.is_ascii_digit())
+                    && tags(&v.tags)
+                    && v.value
+                        .as_ref()
+                        .is_some_and(|v| !v.contains('\0') && v.len() <= 90000),
+                "变量 {} 无效",
+                v.name
+            );
+        }
+        for t in &self.tasks {
+            ensure!(
+                identifier(&t.id)
+                    && !t.name.trim().is_empty()
+                    && t.name.len() <= 256
+                    && tags(&t.tags)
+                    && t.timeout <= 604800
+                    && t.retries <= 20
+                    && t.interval <= 86400
+                    && t.jitter <= 86400
+                    && t.keep <= 100000
+                    && t.args.iter().all(|a| !a.contains('\0'))
+                    && t.vars
+                        .iter()
+                        .all(|s| self.variables.iter().any(|v| &v.name == s)),
+                "任务 {} 配置无效",
+                t.name
+            );
+            for p in [&t.path, &t.before, &t.after] {
+                if !p.is_empty() {
+                    files::script(p)?;
+                }
+            }
+            files::script(&t.path)?;
+            if !t.cwd.is_empty() {
+                files::validate(&t.cwd)?;
+            }
+            jobs::parse(&t.cron)?;
+        }
+        for c in &self.channels {
+            ensure!(
+                identifier(&c.id)
+                    && !c.name.trim().is_empty()
+                    && c.url.is_some()
+                    && matches!(
+                        c.kind.as_str(),
+                        "webhook"
+                            | "feishu"
+                            | "dingtalk"
+                            | "wecom"
+                            | "telegram"
+                            | "bark"
+                            | "ntfy"
+                            | "gotify"
+                            | "serverchan"
+                            | "pushplus"
+                    )
+                    && matches!(c.trigger.as_str(), "all" | "success" | "failure")
+                    && c.tasks
+                        .iter()
+                        .all(|id| self.tasks.iter().any(|t| &t.id == id)),
+                "通知渠道无效"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub struct Store {
+    pub sql: Connection,
+    pub config: Config,
+    pub root: PathBuf,
+    pub key: Cipher,
+    revision: u64,
+}
+
+pub struct Cipher(LessSafeKey);
+impl Cipher {
+    fn load(data: &Path) -> Result<Self> {
+        let path = data.join("key");
+        if !path.try_exists()? {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            file.write_all(&auth::random::<32>())?;
+            file.sync_all()?;
+        }
+        Ok(Self(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &fs::read(path)?).map_err(|_| anyhow!("密钥文件无效"))?,
+        )))
+    }
+    fn seal(&self, id: &str, value: &str) -> Result<String> {
+        ensure!(
+            !value.is_empty() && !value.contains('\0') && value.len() <= 65536,
+            "机密为空或过长"
+        );
+        let nonce = auth::random::<12>();
+        let mut bytes = value.as_bytes().to_vec();
+        self.0
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(id),
+                &mut bytes,
+            )
+            .map_err(|_| anyhow!("加密失败"))?;
+        Ok(B64.encode([nonce.as_slice(), &bytes].concat()))
+    }
+    pub fn open(&self, id: &str, value: &str) -> Result<String> {
+        let err = || anyhow!("机密解密失败，请检查数据密钥");
+        let mut bytes = B64.decode(value).map_err(|_| err())?;
+        ensure!(bytes.len() >= 28, "密文无效");
+        let (nonce, encrypted) = bytes.split_at_mut(12);
+        let plain = self
+            .0
+            .open_in_place(
+                Nonce::try_assume_unique_for_key(nonce).unwrap(),
+                Aad::from(id),
+                encrypted,
+            )
+            .map_err(|_| err())?;
+        Ok(String::from_utf8(plain.to_vec())?)
+    }
+}
+
+impl Store {
+    pub fn open(data: &Path) -> Result<Self> {
+        let sql = Connection::open(data.join("sdeck.db"))?;
+        sql.execute_batch("PRAGMA journal_mode=WAL;
+            PRAGMA synchronous=NORMAL;
+            PRAGMA trusted_schema=OFF;
+            PRAGMA cache_size=-1024;
+            CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, body TEXT NOT NULL, root TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,name TEXT,started INTEGER,
+                duration INTEGER,status TEXT,source TEXT,output BLOB);
+            CREATE INDEX IF NOT EXISTS by_task ON runs(task,id);
+            CREATE INDEX IF NOT EXISTS running ON runs(task) WHERE status='running';
+            CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, created INTEGER, kind TEXT, body TEXT, seen INTEGER DEFAULT 0);
+            UPDATE runs SET status='interrupted' WHERE status='running';")?;
+        let row: Option<(String, String)> = sql
+            .query_row("SELECT body,root FROM config WHERE id=1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let (config, root) = match row {
+            Some((body, dir)) => {
+                ensure!(identifier(&dir), "脚本目录异常");
+                (serde_json::from_str(&body)?, data.join(dir))
+            }
+            None => (Config::default(), data.join("scripts")),
+        };
+        fs::create_dir_all(&root)?;
+        let db = Self {
+            sql,
+            config,
+            root,
+            key: Cipher::load(data)?,
+            revision: u32::from_ne_bytes(auth::random()) as u64,
+        };
+        db.check(&db.config)?;
+        Ok(db)
+    }
+
+    pub fn check(&self, cfg: &Config) -> Result<()> {
+        cfg.validate()?;
+        for v in cfg.variables.iter().filter(|v| v.secret) {
+            self.key.open(&v.name, v.value.as_deref().unwrap())?;
+        }
+        for c in &cfg.channels {
+            auth::endpoint(
+                &self
+                    .key
+                    .open(&format!("url:{}", c.id), c.url.as_deref().unwrap())?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn replace(&mut self, cfg: Config, root: PathBuf) -> Result<()> {
+        self.check(&cfg)?;
+        let body = serde_json::to_string(&cfg)?;
+        ensure!(body.len() <= 2_000_000, "配置过大");
+        let tx = self.sql.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO config VALUES(1,?1,?2)",
+            params![body, root.file_name().and_then(|s| s.to_str())],
+        )?;
+        trim(&tx, &cfg)?;
+        tx.commit()?;
+        self.config = cfg;
+        self.root = root;
+        self.revision += 1;
+        Ok(())
+    }
+    fn update(&mut self, mut cfg: Config, revision: u64) -> Result<()> {
+        ensure!(revision == self.revision, "配置已更新，请刷新后再试");
+        for v in cfg.variables.iter_mut().filter(|v| v.secret) {
+            v.value = match &v.value {
+                Some(s) => Some(self.key.seal(&v.name, s)?),
+                None => self
+                    .config
+                    .variables
+                    .iter()
+                    .find(|x| x.secret && x.name == v.name)
+                    .and_then(|x| x.value.clone()),
+            };
+        }
+        for c in &mut cfg.channels {
+            c.url = match &c.url {
+                Some(s) => Some(self.key.seal(&format!("url:{}", c.id), s)?),
+                None => self
+                    .config
+                    .channels
+                    .iter()
+                    .find(|x| x.id == c.id)
+                    .and_then(|x| x.url.clone()),
+            };
+        }
+        for t in &cfg.tasks {
+            files::check_task(&self.root, t)?;
+        }
+        self.replace(cfg, self.root.clone())
+    }
+    pub fn message(&mut self, kind: &str, body: &str) -> Result<()> {
+        let tx = self.sql.transaction()?;
+        tx.execute(
+            "INSERT INTO messages(created,kind,body) VALUES(unixepoch(),?,?)",
+            (kind, body),
+        )?;
+        tx.execute("DELETE FROM messages WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?)",[self.config.message_limit])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+pub fn trim(sql: &Connection, cfg: &Config) -> Result<()> {
+    sql.execute("DELETE FROM runs WHERE id <= (SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET ?) AND status!='running'",[cfg.history_limit])?;
+    Ok(())
+}
+
+pub struct Snapshot {
+    user: String,
+    event: u64,
+    second: i64,
+    data: Bytes,
+}
+pub async fn state(
+    State(app): State<App>,
+    Extension(user): Extension<auth::User>,
+) -> Api<impl IntoResponse> {
+    let mut cache = app.snapshot.lock().await;
+    let event = *app.events.borrow();
+    let second = chrono::Utc::now().timestamp();
+    let header = [(header::CONTENT_TYPE, "application/json")];
+    if let Some(s) = cache.as_ref()
+        && s.event == event
+        && s.user == user.id
+        && s.second == second
+    {
+        return Ok((header, s.data.clone()));
+    }
+    let identity = user.id.clone();
+    let provider = app.auth.authorize.host_str().unwrap_or_default().to_owned();
+    let callback = app.auth.callback.clone();
+    let data=app.query(move|db|{
+        let mut config=db.config.clone();
+        for v in &mut config.variables {if v.secret{v.value=None}}
+        for c in &mut config.channels {c.url=None}
+        let now=Local::now();
+        let mut next=serde_json::Map::new();
+        for task in &config.tasks {
+            if task.enabled && let Some(cron)=jobs::parse(&task.cron)? && let Ok(n)=cron.find_next_occurrence(&now,false){
+                next.insert(task.id.clone(),json!(n.timestamp()));
+            }
+        }
+        let mut last=db.sql.prepare_cached("SELECT task,id,started,status,duration FROM runs WHERE id IN (SELECT max(id) FROM runs GROUP BY task)")?;
+        let last=last.query_map([],|r|Ok((r.get::<_,String>(0)?,json!({"id":r.get::<_,i64>(1)?,"started":r.get::<_,i64>(2)?,
+            "status":r.get::<_,String>(3)?,"duration":r.get::<_,i64>(4)?}))))?.collect::<rusqlite::Result<serde_json::Map<_,_>>>()?;
+        let stats=db.sql.query_row("SELECT count(*),count(*) FILTER(WHERE status='success'),count(*) FILTER(WHERE status IN ('failure','timeout','interrupted')),
+            (SELECT count(*) FROM messages WHERE seen=0) FROM runs WHERE started>=unixepoch()-86400",[],|r|Ok(json!({
+            "total":r.get::<_,i64>(0)?,"success":r.get::<_,i64>(1)?,"failed":r.get::<_,i64>(2)?,"unread":r.get::<_,i64>(3)?
+        })))?;
+        let mut bins=db.sql.prepare_cached("SELECT (unixepoch()-started)/3600, count(*),count(*) FILTER(WHERE status='success') FROM runs WHERE started>unixepoch()-86400 GROUP BY 1")?;
+        let mut trend=[[0u32;2];24];
+        for result in bins.query_map([], |r|Ok((r.get::<_,i64>(0)?,[r.get::<_,u32>(1)?,r.get::<_,u32>(2)?])))? {
+            let (i,counts)=result?;
+            if (0..24).contains(&i){trend[23-i as usize]=counts;}
+        }
+        let mut running=db.sql.prepare_cached("SELECT id,task FROM runs WHERE status='running'")?;
+        let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+            "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
+    }).await?;
+    *cache = Some(Snapshot {
+        user: identity,
+        event,
+        second,
+        data: data.clone(),
+    });
+    Ok((header, data))
+}
+
+#[derive(Deserialize)]
+pub struct Update {
+    config: Config,
+    revision: u64,
+}
+
+pub async fn save(State(app): State<App>, Json(req): Json<Update>) -> Api<StatusCode> {
+    app.query(move |db| db.update(req.config, req.revision))
+        .await?;
+    app.schedule.notify_one();
+    app.changed();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Filter {
+    page: u32,
+    q: String,
+    status: String,
+    task: String,
+}
+
+pub async fn history(State(app): State<App>, Query(f): Query<Filter>) -> Api {
+    app.query(move |db|{
+        let size=db.config.page_size;
+        let offset=f.page.saturating_mul(size);
+        let mut sql=db.sql.prepare_cached("SELECT id,task,name,started,duration,status,source FROM runs
+            WHERE (?1='' OR instr(lower(name),lower(?1))) AND (?2='' OR status=?2) AND (?3='' OR task=?3)
+            ORDER BY id DESC LIMIT ?4 OFFSET ?5")?;
+        let mut rows=sql.query_map(params![f.q,f.status,f.task,size+1,offset],|r|Ok(json!({
+            "id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?,"name":r.get::<_,String>(2)?,"started":r.get::<_,i64>(3)?,
+            "duration":r.get::<_,i64>(4)?,"status":r.get::<_,String>(5)?,"source":r.get::<_,String>(6)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more=rows.len()>size as usize;
+        rows.truncate(size as usize);
+        Ok(Json(json!({"rows":rows,"more":more})))
+    }).await
+}
+
+pub async fn messages(State(app): State<App>, Query(f): Query<Filter>) -> Api {
+    app.query(move|db|{
+        let size=db.config.page_size;
+        let mut sql=db.sql.prepare_cached("SELECT id,created,kind,body,seen FROM messages WHERE instr(body,?1) OR ?1='' ORDER BY id DESC LIMIT ?2 OFFSET ?3")?;
+        let rows=sql.query_map(params![f.q,size+1,f.page.saturating_mul(size)],|r|Ok(json!({
+            "id":r.get::<_,i64>(0)?,"created":r.get::<_,i64>(1)?,"kind":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,"seen":r.get::<_,bool>(4)?
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Json(json!({"more":rows.len()>size as usize,"rows":&rows[..rows.len().min(size as usize)]})))
+    }).await
+}
+
+async fn change(app: App, sql: &'static str) -> Api<StatusCode> {
+    app.query(move |db| Ok(db.sql.execute(sql, [])?)).await?;
+    app.changed();
+    Ok(StatusCode::NO_CONTENT)
+}
+pub async fn read_messages(State(app): State<App>) -> Api<StatusCode> {
+    change(app, "UPDATE messages SET seen=1 WHERE seen=0").await
+}
+pub async fn clear_messages(State(app): State<App>) -> Api<StatusCode> {
+    change(app, "DELETE FROM messages").await
+}
+pub async fn clear(State(app): State<App>) -> Api<StatusCode> {
+    change(app, "DELETE FROM runs WHERE status!='running'").await
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ciphertext_is_bound_to_its_name() -> Result<()> {
+        let key = Cipher(LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &auth::random::<32>()).unwrap(),
+        ));
+        let encrypted = key.seal("API_KEY", "abc")?;
+        assert_ne!(encrypted, key.seal("API_KEY", "abc")?);
+        assert_eq!(key.open("API_KEY", &encrypted)?, "abc");
+        assert!(key.open("OTHER", &encrypted).is_err());
+        assert!(key.open("API_KEY", "bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn changes_are_atomic_and_old_revisions_fail() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir(&dir)?;
+        let mut db = Store::open(&dir)?;
+        let mut config = db.config.clone();
+        config.tags.push("daily".into());
+        let old = db.revision;
+        db.update(config.clone(), old)?;
+        assert!(db.update(Config::default(), old).is_err());
+        config.tags.push("daily".into());
+        assert!(db.update(config, db.revision).is_err());
+        db.sql
+            .execute("INSERT INTO runs(status) VALUES('running')", [])?;
+        drop(db);
+        let db = Store::open(&dir)?;
+        assert_eq!(db.config.tags, ["daily"]);
+        let status: String = db
+            .sql
+            .query_row("SELECT status FROM runs", [], |r| r.get(0))?;
+        assert_eq!(status, "interrupted");
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}

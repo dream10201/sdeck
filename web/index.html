@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>SDeck · 脚本调度</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <svg class="symbols" aria-hidden="true">
+      <symbol id="mark" viewBox="0 0 40 40">
+        <rect width="40" height="40" rx="12" fill="#355bf5" />
+        <path d="m8 16 12-7 12 7-12 7z" fill="white" />
+        <path d="m8 21 12 7 12-7v4l-12 7-12-7z" fill="#adf1f4" />
+      </symbol>
+    </svg>
+    <section id="login" hidden>
+      <div class="intro">
+        <div class="brand">
+          <svg><use href="#mark" /></svg>SDeck
+        </div>
+        <svg class="art" viewBox="0 0 500 400" fill="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="top" x2="0.8" y2="0.9">
+              <stop stop-color="#fff" />
+              <stop offset="1" stop-color="#c8dcff" />
+            </linearGradient>
+            <linearGradient id="edge">
+              <stop stop-color="#b2d0ff" />
+              <stop offset=".5" stop-color="#e3eaff" />
+              <stop offset="1" stop-color="#8daaff" />
+            </linearGradient>
+            <linearGradient id="blue" x2=".9" y2=".8">
+              <stop stop-color="#7da8ff" />
+              <stop offset="1" stop-color="#3055f1" />
+            </linearGradient>
+            <path
+              id="tile"
+              d="M97 128Q80 118 97 108L230 35Q250 24 270 35L403 108Q420 118 403 128L270 201Q250 212 230 201Z"
+            />
+            <path
+              id="side"
+              d="M88.5 118V135Q89 141 97 146L230 219Q250 230 270 219L403 146Q411 141 411.5 135V118L250 199Z"
+            />
+          </defs>
+          <g stroke="#89a6fb" stroke-dasharray="4 6">
+            <path d="M0 194 249 55 500 194M0 238l250 140 250-140M249 14v372" />
+          </g>
+          <g transform="translate(0 134)">
+            <use href="#side" fill="#5273df" />
+            <use href="#tile" fill="url(#blue)" stroke="#c0e2ff" />
+          </g>
+          <g transform="translate(0 67)">
+            <use href="#side" fill="#9ac5ff" />
+            <use href="#tile" fill="url(#top)" stroke="white" />
+          </g>
+          <use href="#side" fill="url(#edge)" />
+          <use href="#tile" fill="url(#blue)" stroke="#c0f9ff" stroke-width="2" />
+          <path
+            d="m207 83 47 26-47 26m47 4 36-20"
+            stroke="white"
+            stroke-width="10"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+          <g fill="#a6fff7">
+            <circle cx="48" cy="167" r="6" />
+            <circle cx="451" cy="167" r="6" />
+            <circle cx="250" cy="378" r="6" />
+          </g>
+        </svg>
+        <div>
+          <h1>脚本调度，尽在掌握</h1>
+          <p>管理脚本与依赖，安排执行计划，实时查看每一次运行。</p>
+        </div>
+      </div>
+      <div class="auth">
+        <div>
+          <div class="brand">
+            <svg><use href="#mark" /></svg>SDeck
+          </div>
+          <h1>登录工作台</h1>
+          <p>使用已授权的 OAuth 2.0 身份继续。</p>
+          <p id="denied" class="danger" role="alert" hidden>登录失败，请确认授权及身份 ID。</p>
+          <a class="btn primary" href="/oauth/login">使用 OAuth 2.0 登录 <span>→</span></a>
+        </div>
+        <small
+          >基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> · © 2025
+          engigu</small
+        >
+      </div>
+    </section>
+    <div id="shell" hidden>
+      <button id="scrim" data-act="menu" aria-label="关闭菜单"></button>
+      <aside>
+        <a class="brand" href="#home"
+          ><svg><use href="#mark" /></svg>SDeck</a
+        >
+        <nav aria-label="主导航"></nav>
+        <div class="account">
+          <span id="avatar"></span>
+          <div><b id="identity"></b><small>OAuth 2.0</small></div>
+          <button data-act="logout" aria-label="退出登录" title="退出登录"></button>
+        </div>
+      </aside>
+      <div class="workspace">
+        <header>
+          <button data-act="menu" aria-label="菜单" id="menu"></button><b id="crumb"></b
+          ><span class="spacer"></span><span id="online">连接中</span
+          ><button data-act="theme" aria-label="切换主题" title="切换主题"></button
+          ><a href="#messages" id="mail" aria-label="消息记录"></a>
+        </header>
+        <main id="page"></main>
+      </div>
+    </div>
+    <div id="loading" role="status">正在连接 SDeck…</div>
+    <dialog aria-labelledby="dialogTitle"><form id="dialogForm"></form></dialog>
+    <div id="toast" role="status" hidden></div>
+    <input type="file" id="upload" multiple hidden />
+  </body>
+</html>
