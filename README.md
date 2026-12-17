@@ -14,22 +14,38 @@ docker run -d --name sdeck --restart unless-stopped \
 
 ## OAuth 2.0
 
-授权码模式，支持 PKCE S256，使用表单提交客户端凭据。回调路径为 `/oauth/callback`。除回环地址外，所有地址均须使用 HTTPS。
+授权码模式，支持 PKCE S256。回调地址为 `SDECK_URL` 加 `/oauth/callback`。除回环地址外，所有地址均须使用 HTTPS。
+
+### OIDC 自动发现（Logto）
 
 ```dotenv
 SDECK_URL=https://sdeck.example.com
-OAUTH_AUTHORIZE_URL=https://github.com/login/oauth/authorize
-OAUTH_TOKEN_URL=https://github.com/login/oauth/access_token
-OAUTH_USERINFO_URL=https://api.github.com/user
+OAUTH_DISCOVERY_URL=https://auth.example.com/oidc/.well-known/openid-configuration
 OAUTH_CLIENT_ID=
 OAUTH_CLIENT_SECRET=
 OAUTH_ALLOWED_IDS=
-OAUTH_ID_FIELD=id
-OAUTH_SCOPE=read:user
 TZ=Asia/Shanghai
 ```
 
-`OAUTH_ALLOWED_IDS` 为逗号分隔的固定身份 ID。`OAUTH_ID_FIELD` 指向用户信息 JSON 字段，默认 `id`，支持点分路径。`OAUTH_SCOPE` 可选。身份源配置在服务启动时加载。
+启动时读取一次发现文档，校验 `issuer` 并加载授权、令牌和用户信息端点。发现失败时启动失败。默认 `OAUTH_SCOPE=openid`、`OAUTH_ID_FIELD=sub`，可显式覆盖。支持 `client_secret_post` 和 `client_secret_basic`。
+
+### 手动端点（GitHub）
+
+将 `OAUTH_DISCOVERY_URL` 替换为以下配置。
+
+```dotenv
+OAUTH_AUTHORIZE_URL=https://github.com/login/oauth/authorize
+OAUTH_TOKEN_URL=https://github.com/login/oauth/access_token
+OAUTH_USERINFO_URL=https://api.github.com/user
+OAUTH_ID_FIELD=id
+OAUTH_SCOPE=read:user
+```
+
+手动模式使用 `client_secret_post`，默认身份字段为 `id`，授权范围可选。配置了自动发现时忽略手动端点。
+
+### 登录权限
+
+`OAUTH_ALLOWED_IDS` 为逗号分隔的固定用户 ID。使用 Logto 时填写用户的 `sub`。`OAUTH_ID_FIELD` 指向用户信息 JSON 字段，支持点分路径。
 
 所有获准登录的身份均有管理和执行代码的权限。脚本、依赖和面板以同一容器用户运行，只使用可信脚本、依赖与备份。
 

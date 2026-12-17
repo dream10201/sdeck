@@ -60,10 +60,80 @@ impl User {
     }
 }
 
-pub struct OAuth {
-    pub authorize: Url,
+struct Endpoints {
+    authorize: Url,
     token: Url,
     profile: Url,
+    basic_auth: bool,
+}
+
+impl Endpoints {
+    async fn discover(http: &reqwest::Client, address: &str) -> Result<Self> {
+        let url = endpoint(address).context("OAUTH_DISCOVERY_URL 无效")?;
+        let issuer = address
+            .strip_suffix("/.well-known/openid-configuration")
+            .filter(|_| url.query().is_none())
+            .context("OAUTH_DISCOVERY_URL 应以 /.well-known/openid-configuration 结尾")?;
+        let mut response = http
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        ensure!(
+            response.status() == StatusCode::OK,
+            "发现端点返回 {}",
+            response.status()
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                body.len() + chunk.len() <= 128 * 1024,
+                "发现文档超过 128 KiB"
+            );
+            body.extend_from_slice(&chunk);
+        }
+        Self::from_document(issuer, &body)
+    }
+
+    fn from_document(issuer: &str, body: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            issuer: String,
+            authorization_endpoint: String,
+            token_endpoint: String,
+            userinfo_endpoint: String,
+            token_endpoint_auth_methods_supported: Option<Vec<String>>,
+        }
+        let doc: Metadata = serde_json::from_slice(body).context("OIDC 发现文档无效")?;
+        ensure!(
+            doc.issuer.strip_suffix('/').unwrap_or(&doc.issuer) == issuer,
+            "OIDC issuer 与发现地址不匹配"
+        );
+        let checked = |name: &str, value: &str| -> Result<Url> {
+            let url = endpoint(value).with_context(|| format!("{name} 无效"))?;
+            ensure!(
+                url.scheme() == "https" || issuer.starts_with("http://"),
+                "{name} 不能降级为 HTTP"
+            );
+            Ok(url)
+        };
+        let basic_auth = match doc.token_endpoint_auth_methods_supported {
+            None => true,
+            Some(methods) if methods.iter().any(|m| m == "client_secret_post") => false,
+            Some(methods) if methods.iter().any(|m| m == "client_secret_basic") => true,
+            _ => bail!("身份源不支持 client_secret_post 或 client_secret_basic"),
+        };
+        Ok(Self {
+            authorize: checked("authorization_endpoint", &doc.authorization_endpoint)?,
+            token: checked("token_endpoint", &doc.token_endpoint)?,
+            profile: checked("userinfo_endpoint", &doc.userinfo_endpoint)?,
+            basic_auth,
+        })
+    }
+}
+
+pub struct OAuth {
+    endpoints: Endpoints,
     client: String,
     secret: String,
     pub callback: String,
@@ -75,13 +145,9 @@ pub struct OAuth {
 }
 
 impl OAuth {
-    pub fn load() -> Result<Self> {
-        let required = |name: &str| {
-            env::var(name)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .with_context(|| format!("未配置 {name}"))
-        };
+    pub async fn load(http: &reqwest::Client) -> Result<Self> {
+        let setting = |name: &str| env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let required = |name: &str| setting(name).with_context(|| format!("未配置 {name}"));
         let base = endpoint(&required("SDECK_URL")?)?;
         ensure!(
             base.path() == "/" && base.query().is_none(),
@@ -94,19 +160,43 @@ impl OAuth {
             .map(String::from)
             .collect();
         ensure!(!allowed.is_empty(), "请指定允许登录的身份 ID");
+        let client = required("OAUTH_CLIENT_ID")?;
+        let secret = required("OAUTH_CLIENT_SECRET")?;
+        let (endpoints, field, scope) = if let Some(address) = setting("OAUTH_DISCOVERY_URL") {
+            (
+                Endpoints::discover(http, address.trim())
+                    .await
+                    .context("OIDC 自动发现失败")?,
+                "sub",
+                "openid",
+            )
+        } else {
+            (
+                Endpoints {
+                    authorize: endpoint(&required("OAUTH_AUTHORIZE_URL")?)?,
+                    token: endpoint(&required("OAUTH_TOKEN_URL")?)?,
+                    profile: endpoint(&required("OAUTH_USERINFO_URL")?)?,
+                    basic_auth: false,
+                },
+                "id",
+                "",
+            )
+        };
         Ok(Self {
-            authorize: endpoint(&required("OAUTH_AUTHORIZE_URL")?)?,
-            token: endpoint(&required("OAUTH_TOKEN_URL")?)?,
-            profile: endpoint(&required("OAUTH_USERINFO_URL")?)?,
-            client: required("OAUTH_CLIENT_ID")?,
-            secret: required("OAUTH_CLIENT_SECRET")?,
+            endpoints,
+            client,
+            secret,
             callback: base.join("oauth/callback")?.into(),
-            field: env::var("OAUTH_ID_FIELD").unwrap_or_else(|_| "id".into()),
-            scope: env::var("OAUTH_SCOPE").unwrap_or_default(),
+            field: setting("OAUTH_ID_FIELD").unwrap_or_else(|| field.into()),
+            scope: setting("OAUTH_SCOPE").unwrap_or_else(|| scope.into()),
             allowed,
             pending: Mutex::default(),
             sessions: Mutex::default(),
         })
+    }
+
+    pub fn provider(&self) -> &str {
+        self.endpoints.authorize.host_str().unwrap_or_default()
     }
 
     fn cookie(&self, name: &str, value: &str, seconds: u64) -> String {
@@ -124,17 +214,25 @@ impl OAuth {
         code: &str,
         verifier: &str,
     ) -> Result<String> {
-        let token: Value = client
-            .post(self.token.clone())
-            .header(header::ACCEPT, "application/json")
-            .form(&[
+        let mut request = client
+            .post(self.endpoints.token.clone())
+            .header(header::ACCEPT, "application/json");
+        let mut form = vec![
+            ("code", code),
+            ("redirect_uri", &self.callback),
+            ("grant_type", "authorization_code"),
+            ("code_verifier", verifier),
+        ];
+        if self.endpoints.basic_auth {
+            request = request.basic_auth(&self.client, Some(&self.secret));
+        } else {
+            form.extend([
                 ("client_id", self.client.as_str()),
-                ("client_secret", &self.secret),
-                ("code", code),
-                ("redirect_uri", &self.callback),
-                ("grant_type", "authorization_code"),
-                ("code_verifier", verifier),
-            ])
+                ("client_secret", self.secret.as_str()),
+            ]);
+        }
+        let token: Value = request
+            .form(&form)
             .send()
             .await?
             .error_for_status()?
@@ -142,7 +240,7 @@ impl OAuth {
             .await?;
         let token = token["access_token"].as_str().context("授权失败")?;
         let info: Value = client
-            .get(self.profile.clone())
+            .get(self.endpoints.profile.clone())
             .bearer_auth(token)
             .send()
             .await?
@@ -186,7 +284,7 @@ pub async fn login(State(app): State<App>) -> Api<Response> {
         state.clone(),
         (Instant::now() + Duration::from_secs(300), verifier),
     );
-    let mut url = auth.authorize.clone();
+    let mut url = auth.endpoints.authorize.clone();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &auth.client)
@@ -299,6 +397,68 @@ pub async fn logout(State(app): State<App>, headers: HeaderMap) -> impl IntoResp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discover_logto_endpoints() -> Result<()> {
+        use axum::{Json, Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let issuer = format!("http://{}/oidc", listener.local_addr()?);
+        let metadata = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": format!("{issuer}/auth"),
+            "token_endpoint": format!("{issuer}/token"),
+            "userinfo_endpoint": format!("{issuer}/me"),
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"]
+        });
+        let app = Router::new().route(
+            "/oidc/.well-known/openid-configuration",
+            get(|| async move { Json(metadata) }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let url = format!("{issuer}/.well-known/openid-configuration");
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let endpoints = Endpoints::discover(&http, &url).await?;
+        server.abort();
+        assert_eq!(endpoints.authorize.path(), "/oidc/auth");
+        assert_eq!(endpoints.token.path(), "/oidc/token");
+        assert_eq!(endpoints.profile.path(), "/oidc/me");
+        assert!(!endpoints.basic_auth);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_discovery_metadata() {
+        let issuer = "https://auth.example.com/oidc";
+        let mut doc = serde_json::json!({
+            "issuer": issuer,
+            "authorization_endpoint": "https://auth.example.com/auth",
+            "token_endpoint": "https://auth.example.com/token",
+            "userinfo_endpoint": "https://auth.example.com/me"
+        });
+        let parse = |doc: &Value| Endpoints::from_document(issuer, doc.to_string().as_bytes());
+        assert!(parse(&doc).unwrap().basic_auth);
+        for (key, value) in [
+            (
+                "issuer",
+                serde_json::json!("https://auth.example.com/other"),
+            ),
+            (
+                "token_endpoint",
+                serde_json::json!("http://localhost/token"),
+            ),
+            ("authorization_endpoint", serde_json::json!("file:///tmp")),
+            ("userinfo_endpoint", Value::Null),
+            (
+                "token_endpoint_auth_methods_supported",
+                serde_json::json!(["none"]),
+            ),
+        ] {
+            let old = doc[key].take();
+            doc[key] = value;
+            assert!(parse(&doc).is_err(), "{key}");
+            doc[key] = old;
+        }
+    }
 
     #[test]
     fn only_loopback_allows_plain_http() {

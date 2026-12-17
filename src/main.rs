@@ -214,7 +214,12 @@ async fn main() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
-    let auth = auth::OAuth::load()?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("sdeck")
+        .build()?;
+    let auth = auth::OAuth::load(&http).await?;
     let data = PathBuf::from(env::var_os("SDECK_DATA").unwrap_or_else(|| "data".into()));
     fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
@@ -223,11 +228,7 @@ async fn main() -> Result<()> {
     lock.try_lock().context("已有实例正在使用该目录")?;
     let app = Arc::new(Panel {
         auth,
-        http: reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("sdeck")
-            .build()?,
+        http,
         db: Mutex::new(store::Store::open(&data, &logs)?),
         data,
         jobs: Mutex::default(),

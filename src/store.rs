@@ -473,7 +473,7 @@ pub async fn state(
         return Ok((header, s.data.clone()));
     }
     let identity = user.id.clone();
-    let provider = app.auth.authorize.host_str().unwrap_or_default().to_owned();
+    let provider = app.auth.provider().to_owned();
     let callback = app.auth.callback.clone();
     let data=app.query(move|db|{
         let mut config=db.config.clone();
