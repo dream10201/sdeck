@@ -14,9 +14,30 @@ docker run -d --name sdeck --restart unless-stopped \
 
 ## OAuth 2.0
 
-授权码模式，支持 PKCE S256。回调地址为 `SDECK_URL` 加 `/oauth/callback`。除回环地址外，所有地址均须使用 HTTPS。
+选择一组配置写入 `.env`，替换示例域名并填入应用凭据和用户 ID。以下示例的回调地址均为 `https://sdeck.example.com/oauth/callback`。除回环地址外，所有地址均须使用 HTTPS。
 
-### OIDC 自动发现（Logto）
+### GitHub OAuth App
+
+在 GitHub OAuth App 中填写回调地址。使用应用的 Client ID 和 Client Secret，`OAUTH_ALLOWED_IDS` 填写 GitHub 用户的数字 ID。
+
+```dotenv
+SDECK_URL=https://sdeck.example.com
+OAUTH_AUTHORIZE_URL=https://github.com/login/oauth/authorize
+OAUTH_TOKEN_URL=https://github.com/login/oauth/access_token
+OAUTH_USERINFO_URL=https://api.github.com/user
+OAUTH_CLIENT_ID=
+OAUTH_CLIENT_SECRET=
+OAUTH_ALLOWED_IDS=
+OAUTH_ID_FIELD=id
+OAUTH_SCOPE=read:user
+TZ=Asia/Shanghai
+```
+
+手动模式使用 `client_secret_post`，默认身份字段为 `id`，授权范围可选。
+
+### OIDC Discovery（Logto）
+
+在 Logto 的传统 Web 应用中填写回调地址。使用应用的 App ID 和 App Secret，`OAUTH_ALLOWED_IDS` 填写 Logto 用户 ID（`sub`）。
 
 ```dotenv
 SDECK_URL=https://sdeck.example.com
@@ -27,25 +48,11 @@ OAUTH_ALLOWED_IDS=
 TZ=Asia/Shanghai
 ```
 
-启动时读取一次发现文档，校验 `issuer` 并加载授权、令牌和用户信息端点。发现失败时启动失败。默认 `OAUTH_SCOPE=openid`、`OAUTH_ID_FIELD=sub`，可显式覆盖。支持 `client_secret_post` 和 `client_secret_basic`。
-
-### 手动端点（GitHub）
-
-将 `OAUTH_DISCOVERY_URL` 替换为以下配置。
-
-```dotenv
-OAUTH_AUTHORIZE_URL=https://github.com/login/oauth/authorize
-OAUTH_TOKEN_URL=https://github.com/login/oauth/access_token
-OAUTH_USERINFO_URL=https://api.github.com/user
-OAUTH_ID_FIELD=id
-OAUTH_SCOPE=read:user
-```
-
-手动模式使用 `client_secret_post`，默认身份字段为 `id`，授权范围可选。配置了自动发现时忽略手动端点。
+配置 `OAUTH_DISCOVERY_URL` 后，SDeck 忽略手动端点，启动时读取一次发现文档并校验 `issuer`。发现失败会阻止服务启动。默认使用 `OAUTH_SCOPE=openid` 和 `OAUTH_ID_FIELD=sub`，支持 `client_secret_post` 和 `client_secret_basic`。
 
 ### 登录权限
 
-`OAUTH_ALLOWED_IDS` 为逗号分隔的固定用户 ID。使用 Logto 时填写用户的 `sub`。`OAUTH_ID_FIELD` 指向用户信息 JSON 字段，支持点分路径。
+授权码模式支持 PKCE S256。`OAUTH_ALLOWED_IDS` 可填写多个用户 ID，以英文逗号分隔。`OAUTH_ID_FIELD` 指向用户信息 JSON 字段，支持点分路径。
 
 所有获准登录的身份均有管理和执行代码的权限。脚本、依赖和面板以同一容器用户运行，只使用可信脚本、依赖与备份。
 
