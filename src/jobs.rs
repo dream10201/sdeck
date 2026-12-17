@@ -318,13 +318,13 @@ impl Execution {
         }
     }
 
-    async fn execute(&self, app: &App, path: &str, main: bool) -> Result<bool> {
+    async fn execute(&self, data: &FilePath, command: &str) -> Result<bool> {
+        let path = &self.task.path;
         let file = (!path.is_empty())
             .then(|| files::resolve(&self.root, path))
             .transpose()?;
-        let command = if main { self.task.command.as_str() } else { "" };
-        let mut cmd = task_command(&app.data, file.as_deref(), command)?;
-        let work = files::resolve(&app.data, &format!("work/{}", self.task.id))?;
+        let mut cmd = task_command(data, file.as_deref(), command)?;
+        let work = files::resolve(data, &format!("work/{}", self.task.id))?;
         std::fs::create_dir_all(&work)?;
         let dirs = self
             .task
@@ -333,15 +333,8 @@ impl Execution {
             .map(|d| files::resolve(&self.root, d))
             .collect::<Result<Vec<_>>>()?;
         cmd.env_clear();
-        sandbox::apply(
-            &mut cmd,
-            &app.data,
-            &work,
-            &self.root,
-            file.as_deref(),
-            &dirs,
-        )
-        .context("无法启用脚本隔离")?;
+        sandbox::apply(&mut cmd, data, &work, &self.root, file.as_deref(), &dirs)
+            .context("无法启用脚本隔离")?;
         if !self.task.cwd.is_empty() {
             let cwd = files::resolve(&work, &self.task.cwd)?;
             std::fs::create_dir_all(&cwd)?;
@@ -353,20 +346,18 @@ impl Execution {
             .env("TMPDIR", &work)
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
-            .env("NODE_PATH", app.data.join("node_modules"))
+            .env("NODE_PATH", data.join("node_modules"))
             .envs(&self.env)
             .env(
                 "SDECK_FILE",
                 file.as_deref().unwrap_or_else(|| FilePath::new("")),
             )
+            .args(&self.task.args)
             .stdin(Stdio::null())
             .stdout(fd.try_clone()?)
             .stderr(fd)
             .kill_on_drop(true)
             .process_group(0);
-        if main {
-            cmd.args(&self.task.args);
-        }
         let mut child = cmd.spawn().context("无法在隔离环境中启动脚本")?;
         drop(cmd);
         let group = Group(child.id().unwrap() as i32);
@@ -417,19 +408,19 @@ impl Execution {
         Ok(status.success())
     }
 
-    async fn attempt(&self, app: &App) -> Result<bool> {
-        let mut ok =
-            self.task.before.is_empty() || self.execute(app, &self.task.before, false).await?;
+    async fn attempt(&self, data: &FilePath) -> Result<bool> {
+        let t = &self.task;
+        let mut ok = t.before.trim().is_empty() || self.execute(data, &t.before).await?;
         if ok {
-            ok = self.execute(app, &self.task.path, true).await?;
+            ok = self.execute(data, &t.command).await?;
         }
-        if !self.task.after.is_empty() {
-            ok &= self.execute(app, &self.task.after, false).await?;
+        if !t.after.trim().is_empty() {
+            ok &= self.execute(data, &t.after).await?;
         }
         Ok(ok)
     }
 
-    async fn perform(&self, app: &App, source: &str) -> &'static str {
+    async fn perform(&self, data: &FilePath, source: &str) -> &'static str {
         let t = &self.task;
         if t.jitter > 0 && source != "手动" {
             sleep(Duration::from_secs(
@@ -444,9 +435,9 @@ impl Execution {
                 sleep(Duration::from_secs(t.interval)).await;
             }
             let result = if t.timeout == 0 {
-                Ok(self.attempt(app).await)
+                Ok(self.attempt(data).await)
             } else {
-                tokio::time::timeout(Duration::from_secs(t.timeout), self.attempt(app)).await
+                tokio::time::timeout(Duration::from_secs(t.timeout), self.attempt(data)).await
             };
             status = match result {
                 Ok(Ok(true)) => return "success",
@@ -470,7 +461,7 @@ async fn finish(app: App, id: i64, exec: Execution, mut stop: watch::Receiver<bo
     let status = tokio::select! {
         biased;
         _=stop.changed()=>{exec.append("\n[已停止]\n");"stopped"},
-        status=exec.perform(&app,source)=>status,
+        status=exec.perform(&app.data,source)=>status,
     };
     let ms = start.elapsed().as_millis() as i64;
     exec.progress.send_replace(true);
@@ -600,6 +591,51 @@ mod tests {
             assert!(parse(expression).unwrap().is_some());
         }
         assert!(parse("99 * * * *").is_err());
+    }
+
+    #[tokio::test]
+    async fn before_and_after_commands_share_the_task_context() -> Result<()> {
+        use std::fs;
+        if sandbox::abi().is_err() {
+            return Ok(());
+        }
+        let data =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let root = data.join("scripts");
+        let project = root.join("project");
+        fs::create_dir_all(&project)?;
+        fs::write(project.join("main.sh"), "echo main >> trace")?;
+        let mut run = Execution {
+            task: serde_json::from_value(json!({
+                "id":"test", "name":"test", "path":"project/main.sh", "cron":"",
+                "enabled":true, "parallel":false, "pinned":false, "note":"",
+                "timeout":5, "retries":0, "interval":0, "jitter":0, "keep":0, "cwd":"",
+                "args":["a b; $(echo c)"],
+                "before":"test -f \"$SDECK_FILE\" || exit 1\necho \"$VAR\" > trace",
+                "after":"echo \"$@\" >> trace"
+            }))?,
+            root,
+            env: BTreeMap::from([("VAR".into(), "before".into())]),
+            masks: vec![],
+            output: Buffer::default(),
+            progress: watch::channel(false).0,
+        };
+        files::check_task(&run.root, &run.task)?;
+        let trace = project.join("trace");
+        assert!(run.attempt(&data).await?);
+        assert_eq!(
+            fs::read_to_string(&trace)?,
+            "before\nmain\na b; $(echo c)\n"
+        );
+        run.task.before = "echo failed > trace; exit 1".into();
+        assert!(!run.attempt(&data).await?);
+        assert_eq!(fs::read_to_string(&trace)?, "failed\na b; $(echo c)\n");
+        run.task.before = " \n".into();
+        run.task.after = "exit 2".into();
+        assert!(!run.attempt(&data).await?);
+        assert_eq!(fs::read_to_string(trace)?, "failed\na b; $(echo c)\nmain\n");
+        fs::remove_dir_all(data)?;
+        Ok(())
     }
 
     #[test]

@@ -56,11 +56,12 @@ pub fn resolve(root: &Path, name: &str) -> Result<PathBuf> {
 }
 
 pub fn check_task(root: &Path, t: &Task) -> Result<()> {
-    for name in [&t.path, &t.before, &t.after]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-    {
-        ensure!(resolve(root, name)?.is_file(), "找不到任务文件 {name}");
+    if !t.path.is_empty() {
+        ensure!(
+            resolve(root, &t.path)?.is_file(),
+            "找不到任务文件 {}",
+            t.path
+        );
     }
     for dir in &t.read_dirs {
         ensure!(resolve(root, dir)?.is_dir(), "找不到授权目录 {dir}");
@@ -408,8 +409,7 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     let target = resolve(root, &path)?;
                     for t in &db.config.tasks {
                         ensure!(
-                            ![&t.path, &t.before, &t.after].contains(&&path)
-                                && !t.read_dirs.contains(&path),
+                            t.path != path && !t.read_dirs.contains(&path),
                             "任务「{}」正在使用此路径",
                             t.name
                         );
@@ -430,10 +430,7 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     );
                     let mut cfg = db.config.clone();
                     for task in &mut cfg.tasks {
-                        for s in [&mut task.path, &mut task.before, &mut task.after]
-                            .into_iter()
-                            .chain(&mut task.read_dirs)
-                        {
+                        for s in std::iter::once(&mut task.path).chain(&mut task.read_dirs) {
                             if s == &path || s.starts_with(&format!("{path}/")) {
                                 s.replace_range(..path.len(), &to);
                             }

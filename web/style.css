@@ -668,7 +668,7 @@ main {
   gap: 6px;
   min-width: 0;
 }
-#command {
+.command textarea {
   font: 14px/1.6 var(--mono);
   background: var(--soft);
 }

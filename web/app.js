@@ -902,21 +902,27 @@ function taskModal(key, copy = false, path = '') {
     <small>填写后从任务独立工作区下的指定子目录运行，脚本权限不变。额外只读目录包含其所有子目录。</small>
     <div id="readDirs">${readDirs(copy ? [] : t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
     </div></details>
+    <details><summary>前置与后置命令</summary><div class="stack command">
+    <label>前置命令<textarea name="before" rows="3" spellcheck="false" autocapitalize="off" placeholder="mkdir -p output">${html(t.before)}</textarea></label>
+    <label>后置命令<textarea name="after" rows="3" spellcheck="false" autocapitalize="off" placeholder="bash ./cleanup.sh">${html(t.after)}</textarea></label>
+    <small>两项均可留空，分别使用独立的 Bash 进程。可用 <code>"$SDECK_FILE"</code> 和 <code>"$@"</code> 引用任务文件和参数。前置失败会跳过主任务，返回非零退出码后仍执行后置命令。</small>
+    </div></details>
     <details><summary>重试与执行策略</summary><div class="stack">
     <div class="pair">${num('重试次数', 'retries', t) + num('重试间隔（秒）', 'interval', t) + num('随机延迟上限（秒）', 'jitter', t) + num('保留记录 · 0 使用全局上限', 'keep', t)}
-    </div>${pathField('前置脚本', 'before', t.before) + pathField('后置脚本', 'after', t.after)}
-    <small>前置、主脚本和后置脚本分别按各自所在目录授权。</small></div></details>`,
+    </div></div></details>`,
     async (v, fd) => {
       const task = {
         ...t,
         id: copy ? uid() : t.id,
         command: v.command === defaultCommand(v.path) ? '' : v.command,
+        before: v.before,
+        after: v.after,
         cron: v.mode === 'manual' ? '' : v.mode === 'startup' ? '@startup' : v.cron.trim(),
         args: v.args ? v.args.split(/\r?\n/) : [],
         vars: fd.getAll('vars'),
         read_dirs: fd.getAll('read_dirs'),
       }
-      for (const k of ['path', 'name', 'note', 'cwd', 'before', 'after']) task[k] = v[k].trim()
+      for (const k of ['path', 'name', 'note', 'cwd']) task[k] = v[k].trim()
       for (const k of ['retries', 'timeout', 'interval', 'keep', 'jitter']) task[k] = Number(v[k])
       for (const k of ['enabled', 'parallel', 'pinned']) task[k] = fd.has(k)
       await setItem('tasks', copy ? '' : key, task)

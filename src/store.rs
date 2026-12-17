@@ -206,8 +206,9 @@ impl Config {
                     && !t.name.trim().is_empty()
                     && t.name.len() <= 256
                     && (!t.path.is_empty() || !t.command.trim().is_empty())
-                    && t.command.len() <= 16384
-                    && !t.command.contains('\0')
+                    && [&t.before, &t.command, &t.after]
+                        .iter()
+                        .all(|cmd| cmd.len() <= 16384 && !cmd.contains('\0'))
                     && t.timeout <= 604800
                     && t.retries <= 20
                     && t.interval <= 86400
@@ -219,10 +220,8 @@ impl Config {
                 "任务 {} 配置无效",
                 t.name
             );
-            for p in [&t.path, &t.before, &t.after] {
-                if !p.is_empty() {
-                    files::validate(p)?;
-                }
+            if !t.path.is_empty() {
+                files::validate(&t.path)?;
             }
             ensure!(
                 t.read_dirs.len() <= 128 && unique(t.read_dirs.iter().map(String::as_str)),
