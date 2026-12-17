@@ -114,6 +114,7 @@ let editor,
   dirty = false,
   fileBrowser,
   packages,
+  packageRequest,
   submit,
   formRevision,
   toastTimer,
@@ -427,16 +428,57 @@ function records(data) {
       labels[page],
       logs
         ? '执行记录与输出默认保存在 tmpfs，超过 24 MiB 时清理旧记录，容器重启后清空。'
-        : '登录、调度和通知记录。',
+        : '登录、调度、依赖安装和通知记录。',
       (logs ? '' : btn('read', '全部已读')) + btn('clear', '清空记录', '', 'danger', 'delete'),
     ) +
     `<section class="panel">${toolbar(extra, logs ? '搜索任务名称…' : '搜索消息…') + rows + pages(null, data.more)}</section>`
   )
 }
+function installStatus() {
+  const { queue, stage, started, system, last } = state.installs
+  const row = (job, status, label, detail, error = '') => {
+    const action = { install: '安装', reinstall: '重装', remove: '卸载' }[job.action]
+    const title = job.runtime ? `${job.runtime === 'node' ? 'npm' : 'pip'} ${action}` : '启动安装'
+    return `<div class="installRow"><div class="row"><span class="badge ${status}">${label}</span><strong>${title}</strong>
+      <span>${html(job.packages.join(', '))}</span><small>${html(detail)}</small></div>
+      ${error ? `<pre class="danger" tabindex="0">${html(error)}</pre>` : ''}</div>`
+  }
+  const rows = queue.map((job, index) =>
+    index
+      ? row(job, '', '排队中', `前面还有 ${index} 项`)
+      : row(job, 'running', '处理中', `${stage} · ${date(started)} 开始`),
+  )
+  for (const result of [last, system].filter(Boolean).sort((a, b) => b.time - a.time)) {
+    const { job, error, time, stage } = result
+    if (!job.runtime && queue.some((item) => !item.runtime)) continue
+    if (!job.runtime && !cfg.system_packages.length && !cfg.install_script.trim()) continue
+    rows.push(row(job, error ? 'failure' : 'success', error ? '失败' : '已完成', `${error ? stage + ' · ' : ''}${date(time)}`, error))
+  }
+  return rows.length ? panel('安装状态', `<div role="status">${rows.join('')}</div>`) : ''
+}
 function deps() {
+  const heading = title(
+    '语言与依赖',
+    '管理系统库和脚本依赖。',
+    btn('proxy', state.install_proxy ? '下载代理 · 已启用' : '下载代理') +
+      btn('libraries', '启动安装', '', '', 'packages') + add('安装依赖'),
+  ) + installStatus()
+  if (!packages) return heading + '<p role="status">正在读取依赖清单…</p>'
+  if (packages.error) return heading + `<div class="panel body"><p class="danger" role="alert">${html(packages.error)}</p>${btn('reloadPackages', '重新读取')}</div>`
+  const { queue, stage, system } = state.installs
   const libraries = cfg.system_packages.map((name) => {
-    const missing = packages.missing.includes(name)
-    return `<code class="badge ${missing ? 'failure' : 'success'}">${html(name)}${missing ? ' · 待安装' : ''}</code>`
+    const position = queue.findIndex((job) => !job.runtime && job.packages.includes(name))
+    let status = 'success', label = '已安装'
+    if (packages.missing.includes(name) && !(position === 0 && stage === '执行安装脚本')) {
+      if (position >= 0) {
+        status = 'running'
+        label = position ? '排队中' : '安装中'
+      } else {
+        status = 'failure'
+        label = system?.error && system.job.packages.includes(name) ? '安装失败' : '未安装'
+      }
+    }
+    return `<code class="badge ${status}">${html(name)} · ${label}</code>`
   })
   if (cfg.install_script.trim())
     libraries.push(
@@ -455,11 +497,7 @@ function deps() {
     ]
   })
   return (
-    title(
-      '语言与依赖',
-      '管理系统库和脚本依赖。',
-      btn('libraries', '启动安装', '', '', 'packages') + add('安装依赖'),
-    ) +
+    heading +
     `<div class="grid runtimes"><div class="panel row">${fileLabel('x.js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
     ${libraries.length ? panel('启动安装', `<div class="row libraries">${libraries.join('')}</div>`, btn('libraries', '管理')) : ''}
     <section class="panel">${toolbar(`<select aria-label="运行环境"  id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
@@ -471,7 +509,7 @@ function settings() {
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
-  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、启动安装和通知配置。变量值及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
+  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、启动安装和通知配置。变量值、代理和通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
   ${panel('关于 SDeck', `<div class="body"><p>基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> 重构</p><small>Copyright 2025 engigu · Apache License 2.0</small><a href="https://github.com/dream10201/sdeck">查看项目 →</a></div>`)}
   </div>`
   )
@@ -1019,13 +1057,27 @@ function configure() {
     },
   )
 }
-async function manage(action, runtime, items) {
-  const payload = { action, runtime, packages: items }
-  toast('正在处理依赖…')
-  await api('packages', payload)
-  packages = null
-  await render()
-  toast('依赖已更新')
+function proxySettings() {
+  const current = state.install_proxy
+  modal(
+    '下载代理',
+    field('HTTP 或 HTTPS 代理地址', 'proxy', '', 'maxlength="2048" autocomplete="new-password" spellcheck="false" placeholder="http://192.168.1.2:7890"', 'password') +
+      (current ? `<small>当前代理 ${html(current)}，留空保留。</small>` + check('停用并清除代理', 'clear', false) : '') +
+      '<small>用于 APT、启动安装脚本、npm 和 pip。已开始的操作不受影响。地址加密保存，安装脚本可读取代理凭据。</small>',
+    (v) => {
+      const install_proxy = v.clear ? '' : v.proxy.trim()
+      if (!v.clear && !install_proxy) return
+      return persist({ ...cfg, install_proxy }, formRevision)
+    },
+  )
+  if (current) form.elements.clear.onchange = () => (form.elements.proxy.disabled = form.elements.clear.checked)
+}
+async function enqueueInstall(url, payload) {
+  const { position } = await api(url, payload)
+  toast(position === 1 ? '已提交后台处理' : `已加入队列，前面还有 ${position - 1} 项`)
+}
+function manage(action, runtime, items) {
+  return enqueueInstall('packages', { action, runtime, packages: items })
 }
 function startupInstall() {
   const user = state.install_uid === 0 ? 'root（UID 0）' : `UID ${state.install_uid}`
@@ -1037,7 +1089,7 @@ function startupInstall() {
     <small>APT 只补装缺失的包，需要 root 和可写的根文件系统。移出清单不会卸载软件包。</small>
     <label>安装脚本 · Bash<textarea name="install_script" rows="6" spellcheck="false" autocapitalize="off" maxlength="16384" placeholder="playwright install chromium">${html(cfg.install_script)}</textarea></label>
     <small class="danger">安装脚本及其调用的程序以 SDeck 运行用户 ${html(user)} 的权限执行，不受任务沙箱限制，可读写面板数据库和密钥。仅使用可信脚本和依赖。</small>
-    <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}立即执行，每次启动时再次执行。先补装系统库，再运行脚本，总限时 10 分钟。两项均可留空。</small>`,
+    <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}加入后台队列，每次启动时再次执行。先补装系统库，再运行脚本，总限时 10 分钟。两项均可留空。</small>`,
     async (v) => {
       const button = $('[type=submit]', form)
       const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
@@ -1047,15 +1099,7 @@ function startupInstall() {
         if (button.isConnected) formRevision = state.revision
       }
       if (!system_packages.length && !install_script) return
-      button.textContent = '正在安装…'
-      try {
-        await api('packages/system', {})
-        toast('启动安装已完成')
-      } finally {
-        button.textContent = action
-        packages = null
-        if (page === 'packages') await render()
-      }
+      await enqueueInstall('packages/system', {})
     },
     action,
   )
@@ -1189,6 +1233,11 @@ async function action(act, id) {
       }
       if (page === 'packages') return install()
       return resourceModal()
+    case 'proxy':
+      return proxySettings()
+    case 'reloadPackages':
+      packages = null
+      return render()
     case 'libraries':
       return startupInstall()
     case 'editTags':
@@ -1308,7 +1357,15 @@ async function render() {
   if (page === 'history' || page === 'messages' || page === 'home') {
     const params = new URLSearchParams({ page: offset, q: query, status: filter, task: historyTask })
     data = await api((page === 'messages' ? 'messages' : 'history') + '?' + params)
-  } else if (page === 'packages' && !packages) packages = await api('packages')
+  } else if (page === 'packages' && !packages && !packageRequest) {
+    const request = (packageRequest = api('packages'))
+    request.catch((e) => ({ error: e.message })).then((result) => {
+      if (packageRequest !== request) return
+      packageRequest = null
+      packages = result
+      if (page === 'packages') render().catch(fail)
+    })
+  }
   if (token !== renderId) return
   const active = document.activeElement
   const cursor = active.id === 'search' ? [active.selectionStart, active.selectionEnd] : null
@@ -1354,7 +1411,10 @@ async function refresh(force = false) {
   const result = await api('state')
   if (token !== requestId) return
   const updated = result.revision !== state?.revision
-  if (updated) packages = null
+  const previous = state?.installs
+  const finished = result.installs.revision !== previous?.revision
+  const installing = finished || result.installs.stage !== previous?.stage || result.installs.queue.length !== previous?.queue.length
+  if (updated || finished) packages = packageRequest = null
   if (!fmt || state?.timezone !== result.timezone || state?.zone !== result.zone) {
     let timeZone = result.timezone
     try {
@@ -1382,7 +1442,8 @@ async function refresh(force = false) {
     if (force) await fileBrowser.load()
     return
   }
-  if (force || updated || ['home', 'history', 'messages', 'tasks'].includes(page)) await render()
+  if (force || updated || (page === 'packages' && installing) || ['home', 'history', 'messages', 'tasks'].includes(page))
+    await render()
 }
 function navigate(target, task = '') {
   if (page === 'files' && !discard()) {

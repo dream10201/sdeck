@@ -122,6 +122,7 @@ pub struct Config {
     pub install_script: String,
     #[serde(default)]
     pub install_script_confirmed: bool,
+    pub install_proxy: Option<String>,
     pub session_hours: u64,
     pub page_size: u32,
     pub history_limit: u32,
@@ -136,6 +137,7 @@ impl Default for Config {
             system_packages: vec![],
             install_script: String::new(),
             install_script_confirmed: false,
+            install_proxy: None,
             channels: vec![],
             session_hours: 168,
             page_size: 20,
@@ -253,6 +255,7 @@ impl Config {
 pub struct Store {
     pub sql: Connection,
     pub config: Config,
+    pub installs: packages::Installs,
     pub root: PathBuf,
     pub key: Cipher,
     revision: u64,
@@ -379,6 +382,7 @@ impl Store {
         let db = Self {
             sql,
             config,
+            installs: packages::Installs::default(),
             root,
             key: Cipher::load(data)?,
             revision: u32::from_ne_bytes(auth::random()) as u64,
@@ -389,6 +393,7 @@ impl Store {
 
     pub fn check(&self, cfg: &Config) -> Result<()> {
         cfg.validate()?;
+        self.install_proxy(cfg)?;
         for v in &cfg.variables {
             v.decrypt(&self.key)?;
         }
@@ -400,6 +405,13 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    pub fn install_proxy(&self, cfg: &Config) -> Result<Option<reqwest::Url>> {
+        cfg.install_proxy
+            .as_deref()
+            .map(|s| packages::proxy_url(&self.key.open("install:proxy", s)?))
+            .transpose()
     }
 
     pub fn replace(&mut self, cfg: Config, root: PathBuf) -> Result<()> {
@@ -420,6 +432,14 @@ impl Store {
     }
     fn update(&mut self, mut cfg: Config, revision: u64) -> Result<()> {
         ensure!(revision == self.revision, "配置已更新，请刷新后再试");
+        cfg.install_proxy = match cfg.install_proxy.as_deref() {
+            None => self.config.install_proxy.clone(),
+            Some("") => None,
+            Some(s) => Some(
+                self.key
+                    .seal("install:proxy", packages::proxy_url(s)?.as_str())?,
+            ),
+        };
         for v in &mut cfg.variables {
             v.value = match &v.value {
                 Some(s) => Some(self.key.seal(&v.binding(), s)?),
@@ -542,6 +562,8 @@ pub async fn state(
     let callback = app.auth.callback.clone();
     let data=app.query(move|db|{
         let mut config=db.config.clone();
+        let proxy = db.install_proxy(&config)?.map(|url| url.origin().ascii_serialization());
+        config.install_proxy = None;
         for v in &mut config.variables {v.value=None;}
         for c in &mut config.channels {c.url=None}
         let now=Local::now();
@@ -566,7 +588,7 @@ pub async fn state(
         }
         let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"installs":db.installs,"install_proxy":proxy,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
     }).await?;
     *cache = Some(Snapshot {
@@ -830,6 +852,36 @@ mod tests {
                 .open("TOKEN", db.config.variables[0].value.as_deref().unwrap())?,
             value
         );
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn download_proxy_is_encrypted_preserved_and_clearable() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir(&dir)?;
+        let mut db = Store::open(&dir, &dir.join("logs"))?;
+        let address = "http://user:test-password@proxy.local:7890/";
+        let mut cfg = db.config.clone();
+        cfg.install_proxy = Some(address.into());
+        db.update(cfg, db.revision)?;
+        assert!(!serde_json::to_string(&db.config)?.contains("test-password"));
+        let mut edit = db.config.clone();
+        edit.install_proxy = None;
+        db.update(edit.clone(), db.revision)?;
+        drop(db);
+        let mut db = Store::open(&dir, &dir.join("logs"))?;
+        let proxy = db.install_proxy(&db.config)?.unwrap();
+        assert_eq!(proxy.as_str(), address);
+        assert_eq!(
+            proxy.origin().ascii_serialization(),
+            "http://proxy.local:7890"
+        );
+        edit.install_proxy = Some(String::new());
+        db.update(edit, db.revision)?;
+        assert!(db.config.install_proxy.is_none());
         drop(db);
         fs::remove_dir_all(dir)?;
         Ok(())

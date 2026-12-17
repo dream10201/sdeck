@@ -741,8 +741,27 @@ td .name {
   border-radius: 20px;
   font-weight: 550;
 }
-.libraries {
+.libraries,
+.installRow {
   padding: 16px 20px;
+}
+.libraries .badge,
+.installRow {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.installRow + .installRow {
+  border-top: 1px solid var(--line);
+}
+.installRow small {
+  margin-left: auto;
+}
+.installRow pre {
+  margin: 10px 0 0;
+  white-space: pre-wrap;
+  font: 12px/1.6 var(--mono);
+  max-height: 160px;
+  overflow: auto;
 }
 .badge.running {
   color: var(--blue);

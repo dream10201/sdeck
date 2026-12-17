@@ -1,10 +1,54 @@
 use crate::{Api, App, Error, files, jobs};
 use anyhow::{Context, Result, ensure};
-use axum::{Json, extract::State, http::StatusCode};
-use serde::Deserialize;
+use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, env, fs, path::Path, process::Stdio, time::Duration};
-use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command};
+use std::{
+    collections::{HashSet, VecDeque},
+    env, fs,
+    path::Path,
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command, task::JoinHandle};
+
+pub fn proxy_url(value: &str) -> Result<Url> {
+    let address = value.strip_suffix('/').unwrap_or(value);
+    ensure!(
+        value.len() <= 2048
+            && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+            && address
+                .split_once("://")
+                .is_some_and(|(_, host)| !host.contains(['/', '\\'])),
+        "代理地址格式无效"
+    );
+    let url = Url::parse(value).map_err(|_| anyhow::anyhow!("代理地址无效"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.port() != Some(0)
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "请输入 HTTP 或 HTTPS 代理地址，例如 http://192.168.1.2:7890"
+    );
+    Ok(url)
+}
+
+fn proxy_env(proxy: Option<&Url>) -> impl Iterator<Item = (&'static str, &str)> {
+    proxy.into_iter().flat_map(|url| {
+        ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"].map(|key| (key, url.as_str()))
+    })
+}
+
+fn error_tail(bytes: &[u8], proxy: Option<&Url>) -> String {
+    if proxy.is_some_and(|url| !url.username().is_empty() || url.password().is_some()) {
+        return "代理含认证信息，已隐藏命令输出".into();
+    }
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(2000)..])
+        .trim()
+        .to_owned()
+}
 
 pub fn validate_system(names: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
@@ -52,9 +96,9 @@ async fn missing_system(names: &[String]) -> Result<Vec<String>> {
         .collect())
 }
 
-async fn apt(args: &[&str], names: &[String]) -> Result<()> {
-    let child = Command::new("/usr/bin/apt-get")
-        .env_clear()
+async fn apt(args: &[&str], names: &[String], proxy: Option<&Url>) -> Result<()> {
+    let mut cmd = Command::new("/usr/bin/apt-get");
+    cmd.env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("DEBIAN_FRONTEND", "noninteractive")
         .current_dir("/")
@@ -68,29 +112,11 @@ async fn apt(args: &[&str], names: &[String]) -> Result<()> {
             "DPkg::Lock::Timeout=30",
         ])
         .args(args)
-        .args(names.iter().map(|name| format!("?exact-name({name})")))
-        .kill_on_drop(true)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("无法启动 APT")?;
-    let _group = jobs::Group(child.id().unwrap() as i32);
-    let result = child
-        .wait_with_output()
-        .await
-        .context("等待 APT 执行失败")?;
-    let err = String::from_utf8_lossy(&result.stderr);
-    ensure!(
-        result.status.success(),
-        "APT 执行失败 {}",
-        &err[err.ceil_char_boundary(err.len().saturating_sub(1500))..]
-    );
-    Ok(())
+        .args(names.iter().map(|name| format!("?exact-name({name})")));
+    run_install(cmd, "APT", proxy).await
 }
 
-async fn install_apt(names: &[String]) -> Result<()> {
+async fn install_apt(app: &App, names: &[String], proxy: Option<&Url>) -> Result<()> {
     let missing = missing_system(names).await?;
     if missing.is_empty() {
         return Ok(());
@@ -99,7 +125,9 @@ async fn install_apt(names: &[String]) -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "安装系统库需要以 root 运行容器"
     );
-    apt(&["update", "--error-on=any"], &[]).await?;
+    stage(app, "更新 APT 索引");
+    apt(&["update", "--error-on=any"], &[], proxy).await?;
+    stage(app, "安装系统库");
     apt(
         &[
             "install",
@@ -109,8 +137,10 @@ async fn install_apt(names: &[String]) -> Result<()> {
             "--",
         ],
         &missing,
+        proxy,
     )
     .await?;
+    stage(app, "核对系统库");
     let remaining = missing_system(&missing).await?;
     ensure!(
         remaining.is_empty(),
@@ -120,7 +150,7 @@ async fn install_apt(names: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn install_script(data: &Path, script: &str) -> Result<()> {
+async fn install_script(data: &Path, script: &str, proxy: Option<&Url>) -> Result<()> {
     if script.trim().is_empty() {
         return Ok(());
     }
@@ -136,34 +166,41 @@ async fn install_script(data: &Path, script: &str) -> Result<()> {
     .chain(env::split_paths(
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     ));
+    let mut cmd = Command::new("/bin/bash");
+    cmd.args([
+        "--noprofile",
+        "--norc",
+        "-e",
+        "-o",
+        "pipefail",
+        "-c",
+        script,
+        "sdeck-install",
+    ])
+    .env_clear()
+    .env("PATH", env::join_paths(search)?)
+    .env("HOME", data)
+    .env("DEBIAN_FRONTEND", "noninteractive")
+    .env("LANG", "C.UTF-8")
+    .env("PLAYWRIGHT_BROWSERS_PATH", &work)
+    .env("NODE_PATH", data.join("node_modules"))
+    .current_dir(&work);
+    run_install(cmd, "安装脚本", proxy).await
+}
+
+async fn run_install(mut cmd: Command, label: &str, proxy: Option<&Url>) -> Result<()> {
     let (send, mut read) = pipe::pipe()?;
     let fd = send.into_blocking_fd()?;
-    let mut child = Command::new("/bin/bash")
-        .args([
-            "--noprofile",
-            "--norc",
-            "-e",
-            "-o",
-            "pipefail",
-            "-c",
-            script,
-            "sdeck-install",
-        ])
-        .env_clear()
-        .env("PATH", env::join_paths(search)?)
-        .env("HOME", data)
-        .env("DEBIAN_FRONTEND", "noninteractive")
-        .env("LANG", "C.UTF-8")
-        .env("PLAYWRIGHT_BROWSERS_PATH", &work)
-        .env("NODE_PATH", data.join("node_modules"))
-        .current_dir(&work)
+    let mut child = cmd
+        .envs(proxy_env(proxy))
         .stdin(Stdio::null())
         .stdout(fd.try_clone()?)
         .stderr(fd)
         .kill_on_drop(true)
         .process_group(0)
         .spawn()
-        .context("无法启动安装脚本")?;
+        .with_context(|| format!("无法启动{label}"))?;
+    drop(cmd);
     let group = jobs::Group(child.id().unwrap() as i32);
     let mut tail = Vec::new();
     let mut buf = [0u8; 4096];
@@ -187,51 +224,9 @@ async fn install_script(data: &Path, script: &str) -> Result<()> {
             }
             tail.extend_from_slice(&buf[..n]);
         }
-        let text = String::from_utf8_lossy(&tail[tail.len().saturating_sub(2000)..]);
-        anyhow::bail!("安装脚本失败（{status}）\n{}", text.trim());
+        anyhow::bail!("{label}失败（{status}）\n{}", error_tail(&tail, proxy));
     }
     Ok(())
-}
-
-pub async fn install_system(app: &App) -> Result<()> {
-    let _guard = app.installing.try_lock().context("正在处理其他依赖")?;
-    let (names, script) = {
-        let db = app.db.lock().unwrap();
-        (
-            db.config.system_packages.clone(),
-            db.config
-                .install_script_confirmed
-                .then(|| db.config.install_script.clone()),
-        )
-    };
-    let result = tokio::time::timeout(Duration::from_secs(600), async {
-        install_apt(&names).await?;
-        if let Some(script) = script {
-            install_script(&app.data, &script).await?;
-        }
-        Ok(())
-    })
-    .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("启动安装超时（10 分钟）")));
-    if let Err(e) = &result {
-        if let Err(err) = app
-            .db
-            .lock()
-            .unwrap()
-            .message("启动安装", &format!("{e:#}"))
-        {
-            eprintln!("记录启动安装失败信息时出错 {err:#}");
-        }
-        app.changed();
-    }
-    result
-}
-
-pub async fn apply_system(State(app): State<App>) -> Api<StatusCode> {
-    tokio::spawn(async move { install_system(&app).await })
-        .await
-        .map_err(anyhow::Error::from)??;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 pub fn venv() -> String {
@@ -248,14 +243,14 @@ pub fn python() -> String {
     format!("{}/bin/python", venv())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Runtime {
     Node,
     Python,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
     Install,
@@ -263,7 +258,7 @@ enum Action {
     Remove,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
     runtime: Runtime,
@@ -309,34 +304,220 @@ fn specs(req: &Change) -> Result<Vec<String>> {
         .collect()
 }
 
-async fn invoke(dir: &Path, program: &str, args: &[&str], packages: &[String]) -> Result<String> {
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Install {
+    System {
+        packages: Vec<String>,
+        #[serde(skip)]
+        script: Option<String>,
+    },
+    Language(Change),
+}
+
+impl Install {
+    fn system(config: &crate::store::Config) -> Self {
+        Self::System {
+            packages: config.system_packages.clone(),
+            script: (config.install_script_confirmed && !config.install_script.trim().is_empty())
+                .then(|| config.install_script.clone()),
+        }
+    }
+
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::System { .. } => "检查系统库",
+            Self::Language(change) => match change.runtime {
+                Runtime::Node => "运行 npm",
+                Runtime::Python => "运行 pip",
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Completed {
+    job: Install,
+    stage: &'static str,
+    error: Option<String>,
+    time: i64,
+}
+
+#[derive(Default, Serialize)]
+pub struct Installs {
+    queue: VecDeque<Install>,
+    stage: &'static str,
+    started: i64,
+    system: Option<Completed>,
+    last: Option<Completed>,
+    revision: u64,
+}
+
+impl Installs {
+    fn push(&mut self, job: Install) -> Result<bool> {
+        ensure!(self.queue.len() < 16, "依赖操作队列已满");
+        ensure!(!self.queue.contains(&job), "相同操作已在队列中");
+        let first = self.queue.is_empty();
+        if first {
+            self.stage = job.stage();
+            self.started = chrono::Utc::now().timestamp();
+        }
+        self.queue.push_back(job);
+        Ok(first)
+    }
+}
+
+fn stage(app: &App, name: &'static str) {
+    app.db.lock().unwrap().installs.stage = name;
+    app.changed();
+}
+
+async fn execute(app: &App, job: &Install) -> Result<()> {
+    let proxy = {
+        let db = app.db.lock().unwrap();
+        if matches!(job, Install::System { .. }) {
+            ensure!(
+                *job == Install::system(&db.config),
+                "启动安装配置已变化，请重新提交"
+            );
+        }
+        db.install_proxy(&db.config)?
+    };
+    match job {
+        Install::System { packages, script } => {
+            tokio::time::timeout(Duration::from_secs(600), async {
+                install_apt(app, packages, proxy.as_ref()).await?;
+                if let Some(script) = script {
+                    stage(app, "执行安装脚本");
+                    install_script(&app.data, script, proxy.as_ref()).await?;
+                }
+                Ok(())
+            })
+            .await
+            .context("启动安装超时（10 分钟）")?
+        }
+        Install::Language(change) => tokio::time::timeout(
+            Duration::from_secs(300),
+            change_language(app, change, proxy.as_ref()),
+        )
+        .await
+        .context("依赖操作超时（5 分钟）")?,
+    }
+}
+
+fn start_next(app: App) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let job = app.db.lock().unwrap().installs.queue[0].clone();
+        let error = execute(&app, &job).await.err().map(|e| format!("{e:#}"));
+        let mut db = app.db.lock().unwrap();
+        let stage = db.installs.stage;
+        if let Some(error) = &error {
+            let (kind, names) = match &job {
+                Install::System { packages, .. } => ("启动安装", packages),
+                Install::Language(change) => ("依赖管理", &change.packages),
+            };
+            let names = names.join(", ");
+            let summary = format!("{stage}失败 {names}\n{error}");
+            eprintln!("{summary}");
+            if let Err(e) = db.message(kind, &summary) {
+                eprintln!("记录安装错误失败 {e:#}");
+            }
+        }
+        let installs = &mut db.installs;
+        installs.queue.pop_front();
+        let time = chrono::Utc::now().timestamp();
+        let result = Completed {
+            job,
+            stage,
+            error,
+            time,
+        };
+        if matches!(result.job, Install::System { .. }) {
+            installs.system = Some(result);
+        } else {
+            installs.last = Some(result);
+        }
+        installs.revision += 1;
+        installs.stage = installs.queue.front().map_or("", Install::stage);
+        let more = !installs.queue.is_empty();
+        installs.started = if more { time } else { 0 };
+        drop(db);
+        app.changed();
+        if more {
+            start_next(app);
+        }
+    })
+}
+
+pub fn startup(app: &App) -> Result<Option<JoinHandle<()>>> {
+    let mut db = app.db.lock().unwrap();
+    let job = Install::system(&db.config);
+    if matches!(&job, Install::System { packages, script: None } if packages.is_empty()) {
+        return Ok(None);
+    }
+    db.installs.push(job)?;
+    Ok(Some(start_next(app.clone())))
+}
+
+fn enqueue(app: App, change: Option<Change>) -> Api<impl IntoResponse> {
+    let (first, position) = {
+        let mut db = app.db.lock().unwrap();
+        let job = change
+            .map(Install::Language)
+            .unwrap_or_else(|| Install::system(&db.config));
+        let first = db
+            .installs
+            .push(job)
+            .map_err(|e| Error(StatusCode::CONFLICT, e.to_string()))?;
+        (first, db.installs.queue.len())
+    };
+    app.changed();
+    if first {
+        start_next(app);
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({"position": position}))))
+}
+
+pub async fn apply_system(State(app): State<App>) -> Api<impl IntoResponse> {
+    enqueue(app, None)
+}
+
+pub async fn change(State(app): State<App>, Json(mut req): Json<Change>) -> Api<impl IntoResponse> {
+    req.packages = specs(&req)?;
+    enqueue(app, Some(req))
+}
+
+fn manager(dir: &Path, program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    if program == "npm" {
+        cmd.arg("--prefix").arg(dir);
+    }
+    cmd.env_clear()
+        .env("PATH", env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+        .env("PIP_NO_CACHE_DIR", "1")
+        .env("npm_config_update_notifier", "false")
+        .env("npm_config_audit", "false")
+        .env("npm_config_fund", "false")
+        .env("npm_config_ignore_scripts", "true")
+        .current_dir(dir);
+    cmd
+}
+
+async fn invoke(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(300),
-        Command::new(program)
-            .args((program == "npm").then_some("--prefix"))
-            .args((program == "npm").then_some(dir))
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir)
-            .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
-            .env("PIP_NO_CACHE_DIR", "1")
-            .env("npm_config_audit", "false")
-            .env("npm_config_fund", "false")
-            .env("npm_config_ignore_scripts", "true")
-            .args(args)
-            .args(packages)
-            .current_dir(dir)
-            .kill_on_drop(true)
-            .output(),
+        manager(dir, program).args(args).kill_on_drop(true).output(),
     )
     .await
-    .context("依赖操作超时")?
+    .context("读取依赖超时")?
     .context("启动包管理器失败")?;
-    let err = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.success(),
-        "{}",
-        &err[err.ceil_char_boundary(err.len().saturating_sub(2000))..]
+        "读取依赖失败（{}）{}",
+        output.status,
+        error_tail(&output.stderr, None)
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
@@ -346,14 +527,14 @@ pub async fn list(State(app): State<App>) -> Api {
     let names = app.db.lock().unwrap().config.system_packages.clone();
     let executable = python();
     let (node, python, missing) = tokio::try_join!(
-        invoke(data, "node", &["--version"], &[]),
-        invoke(data, "python3", &["--version"], &[]),
+        invoke(data, "node", &["--version"]),
+        invoke(data, "python3", &["--version"]),
         missing_system(&names)
     )?;
     let mut items = Vec::new();
     if data.join("node_modules").is_dir() {
         let value: Value =
-            serde_json::from_str(&invoke(data, "npm", &["ls", "--depth=0", "--json"], &[]).await?)
+            serde_json::from_str(&invoke(data, "npm", &["ls", "--depth=0", "--json"]).await?)
                 .context("npm 列表无效")?;
         if let Some(deps) = value["dependencies"].as_object() {
             for (name, info) in deps {
@@ -363,13 +544,7 @@ pub async fn list(State(app): State<App>) -> Api {
     }
     if data.join(&executable).is_file() {
         let deps: Vec<Value> = serde_json::from_str(
-            &invoke(
-                data,
-                &executable,
-                &["-m", "pip", "list", "--format=json"],
-                &[],
-            )
-            .await?,
+            &invoke(data, &executable, &["-m", "pip", "list", "--format=json"]).await?,
         )
         .context("pip 列表无效")?;
         for v in deps {
@@ -383,25 +558,24 @@ pub async fn list(State(app): State<App>) -> Api {
     ))
 }
 
-pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<StatusCode> {
-    let packages = specs(&req)?;
-    let _guard = app
-        .installing
-        .try_lock()
-        .map_err(|_| Error(StatusCode::CONFLICT, "正在处理其他依赖".into()))?;
+async fn change_language(app: &App, req: &Change, proxy: Option<&Url>) -> Result<()> {
     let data = &app.data;
-    match req.runtime {
+    let (mut cmd, args, label) = match req.runtime {
         Runtime::Python => {
             let dir = venv();
             if !data.join(&dir).join("bin/pip").is_file() {
-                invoke(data, "python3", &["-m", "venv", &dir], &[]).await?;
+                stage(app, "创建 Python 虚拟环境");
+                let mut cmd = manager(data, "python3");
+                cmd.args(["-m", "venv", &dir]);
+                run_install(cmd, "创建 Python 虚拟环境", None).await?;
+                stage(app, "运行 pip");
             }
             let args: &[&str] = match req.action {
                 Action::Install => &["-m", "pip", "install", "--upgrade"],
                 Action::Reinstall => &["-m", "pip", "install", "--force-reinstall"],
                 Action::Remove => &["-m", "pip", "uninstall", "-y"],
             };
-            invoke(data, &python(), args, &packages).await?;
+            (manager(data, &python()), args, "pip")
         }
         Runtime::Node => {
             let args: &[&str] = match req.action {
@@ -409,14 +583,59 @@ pub async fn change(State(app): State<App>, Json(req): Json<Change>) -> Api<Stat
                 Action::Install => &["install", "--save-exact"],
                 Action::Reinstall => &["install", "--save-exact", "--force"],
             };
-            invoke(data, "npm", args, &packages).await?;
+            (manager(data, "npm"), args, "npm")
         }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    };
+    cmd.args(args).args(&req.packages);
+    run_install(cmd, label, proxy).await
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_accepts_only_http_origins_and_protects_credentials() -> Result<()> {
+        let url = proxy_url("https://user:password@[::1]:8443")?;
+        assert!(proxy_env(None).next().is_none());
+        assert!(!error_tail(b"password", Some(&url)).contains("password"));
+        for invalid in [
+            "127.0.0.1:8080",
+            "file:///tmp",
+            "http://",
+            "http://proxy:0",
+            "http://proxy/path",
+            "https://proxy?query",
+            "http://proxy#frag",
+            "http://proxy\nabc",
+            "http://bad host",
+            "http://proxy:99999",
+        ] {
+            assert!(proxy_url(invalid).is_err(), "{invalid:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_serializes_operations_without_exposing_scripts() -> Result<()> {
+        let mut installs = Installs::default();
+        let system = Install::System {
+            packages: vec!["chromium".into()],
+            script: Some("private command".into()),
+        };
+        assert!(installs.push(system.clone())?);
+        assert!(installs.push(system).is_err());
+        assert!(!installs.push(Install::Language(Change {
+            runtime: Runtime::Python,
+            action: Action::Install,
+            packages: vec!["playwright".into()],
+        }))?);
+        let state = serde_json::to_value(installs)?;
+        assert_eq!(state["queue"][0]["packages"][0], "chromium");
+        assert_eq!(state["queue"][1]["runtime"], "python");
+        assert!(!state.to_string().contains("private command"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn install_script_uses_service_permissions_and_stops_on_error() -> Result<()> {
@@ -425,7 +644,7 @@ mod tests {
             u64::from_ne_bytes(crate::auth::random())
         ));
         let cache = data.join("browsers");
-        install_script(&data, " \n").await?;
+        install_script(&data, " \n", None).await?;
         assert!(!cache.exists());
         let script = r#"
             test "$PWD" = "$PLAYWRIGHT_BROWSERS_PATH"
@@ -437,16 +656,31 @@ mod tests {
             chmod 600 ../uid
             echo ready >> result
         "#;
-        for _ in 0..2 {
-            install_script(&data, script).await?;
-        }
+        let proxy = proxy_url("http://127.0.0.1:7890")?;
+        install_script(
+            &data,
+            &format!("{script}\ntest -z \"$http_proxy$https_proxy$HTTP_PROXY$HTTPS_PROXY\""),
+            None,
+        )
+        .await?;
+        let check = format!(
+            r#"{script}
+            for name in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do
+                test "${{!name}}" = '{proxy}'
+            done"#
+        );
+        install_script(&data, &check, Some(&proxy)).await?;
         assert_eq!(
             fs::read_to_string(data.join("uid"))?.trim(),
             unsafe { libc::geteuid() }.to_string()
         );
-        let err = install_script(&data, "echo problem >&2; false | true; echo bad > result")
-            .await
-            .unwrap_err();
+        let err = install_script(
+            &data,
+            "echo problem >&2; false | true; echo bad > result",
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("problem"));
         assert_eq!(fs::read_to_string(cache.join("result"))?, "ready\nready\n");
         fs::remove_dir_all(data)?;

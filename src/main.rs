@@ -37,7 +37,6 @@ struct Panel {
     jobs: Mutex<HashMap<i64, jobs::Job>>,
     schedule: Notify,
     events: watch::Sender<u64>,
-    installing: tokio::sync::Mutex<()>,
     snapshot: tokio::sync::Mutex<Option<store::Snapshot>>,
 }
 
@@ -235,16 +234,18 @@ async fn main() -> Result<()> {
         jobs: Mutex::default(),
         schedule: Notify::new(),
         events: watch::channel(0).0,
-        installing: tokio::sync::Mutex::new(()),
         snapshot: tokio::sync::Mutex::new(None),
     });
     let addr = env::var("SDECK_LISTEN").unwrap_or_else(|_| "127.0.0.1:8052".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     eprintln!("SDeck {addr}");
+    let install = packages::startup(&app)?;
     let startup = app.clone();
     let scheduler = tokio::spawn(async move {
-        if let Err(e) = packages::install_system(&startup).await {
-            eprintln!("启动安装失败 {e:#}");
+        if let Some(install) = install
+            && let Err(e) = install.await
+        {
+            eprintln!("启动安装异常 {e}");
         }
         jobs::scheduler(startup).await
     });
