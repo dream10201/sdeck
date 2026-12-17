@@ -28,7 +28,8 @@ const MAX_TOTAL: u64 = 2 * MAX_FILE;
 const MAX_ARCHIVE: u64 = MAX_TOTAL + 16 * 1024 * 1024;
 pub const MAX_TEXT: usize = 4 * 1024 * 1024;
 const CHUNK: usize = 64 * 1024;
-const MAX_ENTRIES: usize = 4096;
+const MAX_ARCHIVE_ENTRIES: usize = 65_534;
+const PAGE_SIZE: usize = 100;
 
 pub fn validate(name: &str) -> Result<()> {
     ensure!(
@@ -67,7 +68,7 @@ pub fn check_task(root: &Path, t: &Task) -> Result<()> {
     Ok(())
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+fn archive_entries(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
     ensure!(!dir.is_symlink(), "不允许符号链接");
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -81,10 +82,10 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
             .to_str()
             .context("文件名不是 UTF-8")?;
         validate(name)?;
-        ensure!(out.len() < MAX_ENTRIES, "脚本文件过多");
+        ensure!(out.len() < MAX_ARCHIVE_ENTRIES, "超出 ZIP 条目上限");
         if kind.is_dir() {
             out.push(format!("{name}/"));
-            walk(root, &path, out)?;
+            archive_entries(root, &path, out)?;
         } else if kind.is_file() {
             out.push(name.to_owned());
         }
@@ -92,15 +93,74 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-fn entries(root: &Path) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    walk(root, root, &mut files)?;
-    files.sort();
-    Ok(files)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Directory {
+    path: String,
+    q: String,
+    page: usize,
+    dirs: bool,
 }
 
-pub async fn list(State(app): State<App>) -> Api {
-    app.query(|db| Ok(Json(json!(entries(&db.root)?)))).await
+fn list_directory(root: &Path, query: Directory) -> Result<Value> {
+    let dir = if query.path.is_empty() {
+        root.to_path_buf()
+    } else {
+        resolve(root, &query.path)?
+    };
+    ensure!(!dir.is_symlink() && dir.is_dir(), "目录不存在或不可访问");
+    let search = query.q.trim().to_lowercase();
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !kind.is_dir() && (query.dirs || !kind.is_file()) {
+            continue;
+        }
+        let Ok(mut name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == "__pycache__" || (!search.is_empty() && !name.to_lowercase().contains(&search)) {
+            continue;
+        }
+        let path = entry.path();
+        let relative = path
+            .strip_prefix(root)?
+            .to_str()
+            .context("文件名不是 UTF-8")?;
+        if validate(relative).is_err() {
+            continue;
+        }
+        if kind.is_dir() {
+            name.push('/');
+        }
+        entries.push((kind.is_file(), name));
+    }
+    let total = entries.len();
+    let pages = total.div_ceil(PAGE_SIZE).max(1);
+    let page = query.page.min(pages - 1);
+    let start = page * PAGE_SIZE;
+    if start > 0 {
+        entries.select_nth_unstable(start);
+    }
+    let visible = &mut entries[start..];
+    if visible.len() > PAGE_SIZE {
+        visible.select_nth_unstable(PAGE_SIZE);
+    }
+    let visible = &mut visible[..(total - start).min(PAGE_SIZE)];
+    visible.sort_unstable();
+    let items: Vec<_> = visible.iter().map(|(_, name)| name).collect();
+    Ok(json!({"items":items, "total":total, "page":page, "pages":pages}))
+}
+
+pub async fn list(State(app): State<App>, Query(query): Query<Directory>) -> Api {
+    let result = tokio::task::spawn_blocking(move || {
+        let root = app.db.lock().unwrap().root.clone();
+        list_directory(&root, query)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -405,7 +465,9 @@ fn archive(root: &Path, cfg: Option<&Config>, out: impl Write) -> Result<()> {
         ""
     };
     let mut total = 0;
-    for name in entries(root)? {
+    let mut entries = Vec::new();
+    archive_entries(root, root, &mut entries)?;
+    for name in entries {
         let dest = format!("{prefix}{name}");
         if name.ends_with('/') {
             zip.add_directory(dest, opts)?;
@@ -448,7 +510,10 @@ pub async fn backup(State(app): State<App>, Query(q): Query<Backup>) -> Api<impl
 
 fn unpack(input: impl Read + Seek, dir: &Path, restore: bool) -> Result<Option<Config>> {
     let mut zip = ZipArchive::new(input).context("无法打开 ZIP")?;
-    ensure!(zip.len() <= MAX_ENTRIES + usize::from(restore), "文件过多");
+    ensure!(
+        zip.len() <= MAX_ARCHIVE_ENTRIES + usize::from(restore),
+        "超出 ZIP 条目上限"
+    );
     let mut budget = MAX_TOTAL;
     let mut cfg = None;
     for i in 0..zip.len() {
@@ -553,6 +618,49 @@ pub async fn extract(State(app): State<App>, Query(q): Query<Name>, body: Body) 
 mod tests {
     use super::*;
     use std::{io::Cursor, os::unix::fs::symlink};
+
+    #[test]
+    fn browsing_is_shallow_paginated_and_confined() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let sub = root.join("sub");
+        fs::create_dir_all(sub.join("nested"))?;
+        fs::write(root.join("a.js"), "")?;
+        symlink(&sub, root.join("linked"))?;
+        for i in 0..=PAGE_SIZE {
+            fs::write(sub.join(format!("job-{i:03}.py")), "")?;
+        }
+        let browse = |path: &str, page, q: &str, dirs| {
+            list_directory(
+                &root,
+                Directory {
+                    path: path.into(),
+                    page,
+                    q: q.into(),
+                    dirs,
+                },
+            )
+        };
+        assert_eq!(browse("", 0, "", false)?["items"], json!(["sub/", "a.js"]));
+        let first = browse("sub", 0, "", false)?;
+        assert_eq!(first["total"], PAGE_SIZE + 2);
+        assert_eq!(first["items"].as_array().unwrap().len(), PAGE_SIZE);
+        assert_eq!(first["items"][0], "nested/");
+        assert_eq!(
+            browse("sub", 1, "", false)?["items"],
+            json!(["job-099.py", "job-100.py"])
+        );
+        assert_eq!(
+            browse("sub", 0, "JOB-100", false)?["items"],
+            json!(["job-100.py"])
+        );
+        assert_eq!(browse("sub", 0, "", true)?["items"], json!(["nested/"]));
+        for invalid in ["linked", "../", "sub/../", "a.js", "/tmp"] {
+            assert!(browse(invalid, 0, "", false).is_err());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 
     #[test]
     fn paths_are_confined() {

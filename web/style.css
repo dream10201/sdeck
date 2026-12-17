@@ -1026,10 +1026,75 @@ summary {
   border-top: 1px solid var(--line);
   font-size: 13px;
 }
-#tree {
-  padding: 10px;
+.directory {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.dirTop {
+  padding: 6px 12px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.dirTop .search {
+  margin-top: 5px;
+  max-width: none;
+}
+.crumbs {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow-x: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.crumbs button {
+  padding-inline: 3px;
+  max-width: none;
+}
+.crumbs [aria-current] {
+  color: var(--ink);
+}
+.entries {
+  padding: 8px;
   flex: 1;
   overflow: auto;
+  overscroll-behavior: contain;
+}
+.entries p {
+  padding: 16px;
+  text-align: center;
+}
+.pager:not(:empty) {
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  align-items: center;
+  padding: 7px;
+  border-top: 1px solid var(--line);
+}
+.pager button {
+  min-height: 32px;
+  padding: 4px 8px;
+}
+#pathPicker .directory {
+  height: min(60dvh, 520px);
+}
+#pathPicker .node {
+  min-height: 38px;
+  padding-inline: 10px;
+}
+.pathField {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+.pathField button {
+  min-height: 38px;
+}
+#readDirs:empty {
+  display: none;
 }
 .node {
   padding: 3px 5px;
@@ -1045,6 +1110,10 @@ summary {
   font-weight: 450;
   font-size: 13px;
   color: var(--ink);
+}
+.node [data-act='dir'] {
+  font-weight: 600;
+  color: var(--blue);
 }
 .node .tool {
   width: 28px;
@@ -1294,7 +1363,8 @@ summary {
   .browser {
     border-right: none;
     border-bottom: 1px solid var(--line);
-    max-height: 260px;
+    height: min(46dvh, 380px);
+    min-height: 270px;
   }
   .browser > a {
     padding: 8px 16px;

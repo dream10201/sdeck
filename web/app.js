@@ -30,6 +30,7 @@ const paths = {
   search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6',
   download: 'M4 15v5h16v-5M12 3v13l-6-6m6 6 6-6',
   upload: 'M4 15v5h16v-5M12 16V3M6 9l6-6 6 6',
+  reload: 'M20 8a9 9 0 1 0 1 7M20 3v6h-6',
   folder: 'M3 5h7l2 3h9v12H3z',
   file: 'M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4',
   copy: 'M9 9h12v12H9zM15 6V3H3v12h3',
@@ -111,7 +112,7 @@ let page = route(),
   selection = new Set()
 let editor,
   dirty = false,
-  files = [],
+  fileBrowser,
   packages,
   submit,
   formRevision,
@@ -134,11 +135,11 @@ function fail(e) {
     $('#error').hidden = false
   } else toast(e.message, true)
 }
-async function api(url, data, method = data === undefined ? 'GET' : 'POST') {
+async function api(url, data, method = data === undefined ? 'GET' : 'POST', signal) {
   const headers = { 'X-Sdeck': '1' }
   const body = data instanceof Blob ? data : JSON.stringify(data)
   if (typeof body === 'string') headers['Content-Type'] = 'application/json'
-  const res = await fetch('/api/' + url, { method, headers, body })
+  const res = await fetch('/api/' + url, { method, headers, body, signal })
   if (res.status === 401) {
     login()
     throw new Error('请使用 OAuth 2.0 登录')
@@ -156,6 +157,7 @@ async function api(url, data, method = data === undefined ? 'GET' : 'POST') {
 function login() {
   stream?.close()
   live?.close()
+  $('#pathPicker').close()
   dialog.close()
   $('#shell').hidden = true
   $('#loading').hidden = true
@@ -473,20 +475,158 @@ function filePage() {
         btn('upload', '上传', '', '', 'upload') +
         add('新建文件'),
     ) +
-    `<p id="transfer" role="status" hidden></p><section class="panel editor"><div class="browser">${toolbar('', '搜索文件…')}<div id="tree"></div><a href="/api/backup?scripts=true">下载脚本 ZIP</a></div><div id="codePane">${empty('选择文件开始编辑', add('新建文件'))}</div></section>`
+    `<p id="transfer" role="status" hidden></p><section class="panel editor"><div class="browser"><div class="directory" id="tree"></div><a href="/api/backup?scripts=true">下载脚本 ZIP</a></div><div id="codePane">${editorEmpty()}</div></section>`
   )
 }
-function fileTree() {
-  $('#tree').innerHTML =
-    files
-      .filter((f) => matches(f))
-      .map((f) => {
-        const dir = f.endsWith('/'),
-          path = dir ? f.slice(0, -1) : f
-        return `<div class="node ${editor?.path === path ? 'selected' : ''}">${btn(dir ? 'addChild' : 'open', path, path, 'link', dir ? 'folder' : 'file')}${tool('rename', '重命名', path, 'edit')}${tool('delete', '删除', path)}</div>`
-      })
-      .join('') || '<p>暂无文件</p>'
+const joinPath = (dir, name) => (dir ? `${dir}/${name}` : name)
+const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf('/')))
+const editorEmpty = () => empty('选择文件开始编辑', add('新建文件'))
+
+function directoryBrowser(host, { initial = '', pick, grants } = {}) {
+  const editing = !pick && !grants
+  host.innerHTML = `<div class="dirTop"><div class="row"><div class="crumbs" aria-label="目录路径"></div>${tool('reloadDir', '刷新目录', '', 'reload')}</div>
+    <label class="search">${icon('search')}<input aria-label="搜索当前目录" type="search" placeholder="搜索当前目录…"></label></div>
+    <div class="entries" aria-live="polite"></div><div class="pager"></div>`
+  const search = $('input', host),
+    list = $('.entries', host),
+    pager = $('.pager', host),
+    crumbs = $('.crumbs', host)
+  let dir = initial,
+    index = 0,
+    timer,
+    controller
+  async function load(path = dir, requested = index) {
+    clearTimeout(timer)
+    controller?.abort()
+    controller = new AbortController()
+    const { signal } = controller
+    if (dir !== path) search.value = ''
+    dir = path
+    index = requested
+    let part = ''
+    crumbs.innerHTML =
+      btn('dir', '根目录', '', 'link') +
+      (dir
+        ? dir
+            .split('/')
+            .map((name) => {
+              part = joinPath(part, name)
+              return ' / ' + btn('dir', name, part, 'link')
+            })
+            .join('')
+        : '')
+    crumbs.lastElementChild.setAttribute('aria-current', 'location')
+    crumbs.scrollLeft = crumbs.scrollWidth
+    const params = new URLSearchParams({ path: dir, q: search.value, page: index, dirs: !!grants })
+    list.setAttribute('aria-busy', 'true')
+    list.innerHTML = '<p>加载中…</p>'
+    pager.replaceChildren()
+    try {
+      const data = await api('files?' + params, undefined, 'GET', signal)
+      if (signal.aborted || !host.isConnected) return
+      index = data.page
+      list.innerHTML =
+        data.items
+          .map((entry) => {
+            const folder = entry.endsWith('/'),
+              name = folder ? entry.slice(0, -1) : entry
+            const full = joinPath(dir, name)
+            const action = folder ? 'dir' : editing ? 'open' : 'pickFile'
+            let controls = ''
+            if (editing)
+              controls = tool('rename', '重命名或移动', full, 'edit') + tool('delete', '删除', full)
+            else if (grants)
+              controls = `<input type="checkbox" aria-label="授权目录 ${html(full)}" value="${html(full)}" ${grants.has(full) ? 'checked' : ''}>`
+            return `<div class="node">${btn(action, name, full, 'link', folder ? 'folder' : 'file')}${controls}</div>`
+          })
+          .join('') || `<p>${search.value ? '没有匹配项' : grants ? '没有子目录' : '目录为空'}</p>`
+      list.scrollTop = 0
+      if (editing) markSelected()
+      pager.innerHTML = `${index ? btn('dirPrev', '上一页') : ''}<small>${index + 1} / ${data.pages} · ${data.total} 项</small>${index + 1 < data.pages ? btn('dirNext', '下一页') : ''}`
+    } catch (e) {
+      if (!signal.aborted) list.textContent = e.message
+    } finally {
+      if (!signal.aborted) list.removeAttribute('aria-busy')
+    }
+  }
+  search.oninput = () => {
+    clearTimeout(timer)
+    controller?.abort()
+    timer = setTimeout(() => load(dir, 0), 160)
+  }
+  host.onclick = (e) => {
+    const button = e.target.closest('[data-act]')
+    if (!button) return
+    const { act, id } = button.dataset
+    if (act === 'dir') load(id, 0)
+    else if (act === 'reloadDir') load()
+    else if (act === 'dirNext' || act === 'dirPrev') load(dir, index + (act === 'dirNext' ? 1 : -1))
+    else if (act === 'pickFile') pick(id)
+    else return
+    e.stopPropagation()
+  }
+  if (grants)
+    list.onchange = (e) => {
+      const box = e.target
+      if (box.checked) grants.add(box.value)
+      else grants.delete(box.value)
+      $('#grantCount').textContent = grants.size
+    }
+  load()
+  return {
+    get path() {
+      return dir
+    },
+    load,
+    close() {
+      clearTimeout(timer)
+      controller?.abort()
+    },
+  }
 }
+
+function markSelected() {
+  for (const row of $$('#tree .node'))
+    row.classList.toggle('selected', $('[data-act=open]', row)?.dataset.id === editor?.path && !!editor)
+}
+
+function pathField(label, key, value = '') {
+  return `<div class="pathField">${field(label, key, value, 'placeholder="相对路径，可留空" autocomplete="off"')}${btn('browse', '浏览', key, '', 'folder')}</div>`
+}
+function readDirs(dirs) {
+  return many('已授权的只读目录', 'read_dirs', dirs, dirs)
+}
+function browse(key) {
+  const dirs = key === 'read_dirs'
+  const input = form.elements[key]
+  const grants = dirs ? new Set(new FormData(form).getAll('read_dirs')) : null
+  const picker = $('#pathPicker')
+  picker.innerHTML = `<div class="panelTitle"><h2 id="pickerTitle">${dirs ? '选择只读目录' : '选择任务文件'}</h2><button type="button" class="tool" aria-label="关闭">${icon('close')}</button></div>
+    <div class="directory"></div>
+    ${dirs ? `<footer><small>已选 <span id="grantCount">${grants.size}</span> 个目录</small><button type="button" class="primary">确定</button></footer>` : ''}`
+  picker.showModal()
+  const browser = directoryBrowser($('.directory', picker), {
+    initial: dirs ? '' : parentPath(input.value),
+    grants,
+    pick(path) {
+      input.value = path
+      input.dispatchEvent(new Event('input'))
+      picker.close()
+    },
+  })
+  $('button', picker).onclick = () => picker.close()
+  if (dirs)
+    $('footer button', picker).onclick = () => {
+      $('#readDirs').innerHTML = readDirs([...grants])
+      picker.close()
+    }
+  picker.onclose = () => {
+    browser.close()
+    picker.replaceChildren()
+  }
+  $('input[type=search]', picker).focus()
+}
+
 const tokens = {
   shell:
     /(#.*)|("(?:\\.|[^"\\\n])*"|'[^'\n]*')|(\b(?:if|then|else|fi|elif|case|esac|while|for|do|done|in|function|return|exit|local|export|set)\b)|(\$[\w@?#]+|\b\d+\b)|(\b(?:echo|printf|read|cd|test|exec|source)\b)/g,
@@ -513,7 +653,7 @@ function showFile() {
     $('#codePane').innerHTML =
       header +
       `<div class="empty">${icon('file')}<h2>${fileSize(editor.size)}</h2><p>${editor.large ? '超过 4 MiB，无法在线编辑' : '二进制文件，无法在线编辑'}</p></div>`
-    fileTree()
+    markSelected()
     return
   }
   $('#codePane').innerHTML =
@@ -571,7 +711,7 @@ function showFile() {
     }
   }
   update()
-  fileTree()
+  markSelected()
 }
 async function saveFile() {
   const file = editor,
@@ -660,10 +800,7 @@ function bindVariables() {
   $('#clearVars').onclick = () => update(false)
   update()
 }
-async function taskModal(key, copy = false, path = '') {
-  const entries = await api('files')
-  const dirs = entries.filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1))
-  const scripts = entries.filter((s) => !s.endsWith('/'))
+function taskModal(key, copy = false, path = '') {
   const original = cfg.tasks.find((t) => t.id === key)
   const t = original || {
     id: uid(),
@@ -690,12 +827,11 @@ async function taskModal(key, copy = false, path = '') {
     '0 9 * * 1-5': '工作日 09:00',
     '0 0 1 * *': '每月 1 日',
   }
-  const optional = ['', ...scripts]
   modal(
     key && !copy ? '编辑脚本任务' : '新建脚本任务',
     `
     ${field('任务名称', 'name', t.name + (copy ? ' 副本' : ''), 'required maxlength="128" autofocus')}
-    <label>任务文件<select name="path"><option value="">不绑定文件 · 仅运行命令</option>${options(scripts, t.path)}</select></label>
+    ${pathField('任务文件 · 留空仅运行命令', 'path', t.path)}
     <div class="command"><div class="row"><label for="command">运行命令</label><span class="spacer"></span><button id="resetCommand" class="link" type="button">恢复自动命令</button></div>
     <textarea id="command" name="command" rows="2" spellcheck="false" autocapitalize="off" placeholder="输入 Bash 命令或选择任务文件">${html(t.command || defaultCommand(t.path))}</textarea>
     <small>自定义命令使用 Bash。<code>"$SDECK_FILE"</code> 引用所选文件，<code>"$@"</code> 引用任务参数。</small>
@@ -709,11 +845,11 @@ async function taskModal(key, copy = false, path = '') {
     <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作子目录', 'cwd', t.cwd, 'placeholder="相对于此任务的独立工作目录"')}
     <small>任务独享可写工作区。脚本只读，授权目录及其子目录中的文件对本任务可见。</small>
-    ${many('额外只读目录', 'read_dirs', dirs, copy ? [] : t.read_dirs)}
+    <div id="readDirs">${readDirs(copy ? [] : t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
     </div></details>
     <details><summary>重试与执行策略</summary><div class="stack">
     <div class="pair">${num('重试次数', 'retries', t) + num('重试间隔（秒）', 'interval', t) + num('随机延迟上限（秒）', 'jitter', t) + num('保留记录 · 0 使用全局上限', 'keep', t)}
-    ${select('前置脚本', 'before', optional, t.before) + select('后置脚本', 'after', optional, t.after)}</div></div></details>`,
+    </div>${pathField('前置脚本', 'before', t.before) + pathField('后置脚本', 'after', t.after)}</div></details>`,
     async (v, fd) => {
       const task = {
         ...t,
@@ -740,7 +876,7 @@ async function taskModal(key, copy = false, path = '') {
     $('#resetCommand').hidden = !f.path.value
     $('#javaHint').hidden = fileKind(f.path.value) !== 'JAR'
   }
-  f.path.onchange = () => updateCommand()
+  f.path.oninput = () => updateCommand()
   $('#resetCommand').onclick = () => updateCommand(true)
   updateCommand()
   bindVariables()
@@ -829,19 +965,20 @@ function resourceModal(key) {
     )
   }
 }
-function newFile(prefix = '', dir = false) {
+function newFile(dir = false) {
+  const prefix = joinPath(fileBrowser.path, '')
   modal(
     dir ? '新建目录' : '新建文件',
     field('相对路径', 'path', prefix, 'required autofocus placeholder="scripts/daily.py"'),
     async (v) => {
       const path = v.path.trim()
       const res = await api('files', { path, op: dir ? 'mkdir' : 'save', text: '' })
-      files = await api('files')
+      await fileBrowser.load(parentPath(path), 0)
       if (!dir) {
         editor = { path, hash: res.hash, text: '' }
         showFile()
         $('#source').focus()
-      } else fileTree()
+      }
     },
     '创建',
   )
@@ -945,12 +1082,9 @@ async function remove(keys) {
     if (editor?.path === path) {
       editor = null
       dirty = false
-      await render()
-    } else {
-      files = await api('files')
-      fileTree()
+      $('#codePane').innerHTML = editorEmpty()
     }
-    return
+    return fileBrowser.load()
   }
   const next = structuredClone(cfg)
   const keep = (v) => !keys.includes(keyOf(v))
@@ -966,6 +1100,7 @@ async function remove(keys) {
   await persist(next)
 }
 function pickFiles(mode) {
+  const folder = fileBrowser?.path || ''
   const input = $('#upload')
   input.accept = mode === 'upload' ? '' : '.zip'
   input.multiple = mode !== 'restore'
@@ -983,12 +1118,12 @@ function pickFiles(mode) {
           if (!confirm('恢复将切换当前脚本和任务配置，仅导入可信备份。继续吗？')) return
           await api('restore', file)
         } else if (mode === 'extract') {
-          const path = prompt('解压到新目录', file.name.replace(/\.zip$/i, ''))
+          const path = prompt('解压到新目录', joinPath(folder, file.name.replace(/\.zip$/i, '')))
           if (!path) continue
           await api('extract?' + new URLSearchParams({ path }), file)
         } else {
           if (file.size > 1024 ** 3) throw new Error('单文件超过 1 GiB')
-          await api('file?' + new URLSearchParams({ path: file.name }), file, 'PUT')
+          await api('file?' + new URLSearchParams({ path: joinPath(folder, file.name) }), file, 'PUT')
         }
       }
       if (mode === 'restore') await refresh(true)
@@ -997,14 +1132,7 @@ function pickFiles(mode) {
       fail(e)
     } finally {
       if (status) status.hidden = true
-      if (page === 'files') {
-        try {
-          files = await api('files')
-          if ($('#tree')) fileTree()
-        } catch (e) {
-          fail(e)
-        }
-      }
+      if (page === 'files') await fileBrowser.load()
     }
   }
   input.click()
@@ -1083,11 +1211,10 @@ async function action(act, id) {
       return openFile(id)
     case 'saveFile':
       return saveFile()
-    case 'addChild':
-      if (discard()) newFile(id + '/')
-      break
+    case 'browse':
+      return browse(id)
     case 'mkdir':
-      newFile('', true)
+      newFile(true)
       break
     case 'rename':
       modal('重命名或移动', field('目标路径', 'path', id, 'required'), async (v) => {
@@ -1102,8 +1229,7 @@ async function action(act, id) {
             $('.tools a').href = '/api/download?' + new URLSearchParams({ path: editor.path })
           }
         }
-        files = await api('files')
-        fileTree()
+        await fileBrowser.load()
         await refresh()
       })
       break
@@ -1155,8 +1281,7 @@ async function render() {
   if (page === 'history' || page === 'messages' || page === 'home') {
     const params = new URLSearchParams({ page: offset, q: query, status: filter, task: historyTask })
     data = await api((page === 'messages' ? 'messages' : 'history') + '?' + params)
-  } else if (page === 'files') files = await api('files')
-  else if (page === 'packages' && !packages) packages = await api('packages')
+  } else if (page === 'packages' && !packages) packages = await api('packages')
   if (token !== renderId) return
   const active = document.activeElement
   const cursor = active.id === 'search' ? [active.selectionStart, active.selectionEnd] : null
@@ -1170,7 +1295,7 @@ async function render() {
       break
     case 'files':
       main.innerHTML = filePage()
-      fileTree()
+      fileBrowser = directoryBrowser($('#tree'))
       if (editor) showFile()
       break
     case 'settings':
@@ -1227,10 +1352,7 @@ async function refresh(force = false) {
   $('#avatar').textContent = state.user.slice(0, 1).toUpperCase()
   $('#mail').classList.toggle('unread', state.stats.unread > 0)
   if (page === 'files' && $('#codePane')) {
-    if (updated || force) {
-      files = await api('files')
-      if ($('#tree')) fileTree()
-    }
+    if (force) await fileBrowser.load()
     return
   }
   if (force || updated || ['home', 'history', 'messages', 'tasks'].includes(page)) await render()
@@ -1240,6 +1362,8 @@ function navigate(target, task = '') {
     history.replaceState(null, '', '#files')
     return
   }
+  fileBrowser?.close()
+  fileBrowser = null
   editor = null
   dirty = false
   page = target
@@ -1262,7 +1386,6 @@ document.addEventListener('input', (e) => {
   if (e.target.id !== 'search' || e.isComposing) return
   query = e.target.value
   offset = 0
-  if (page === 'files') return fileTree()
   clearTimeout(searchTimer)
   if (['history', 'messages'].includes(page)) searchTimer = setTimeout(() => render().catch(fail), 160)
   else render().catch(fail)
