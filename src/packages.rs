@@ -119,7 +119,7 @@ pub async fn apply_system(State(app): State<App>) -> Api<StatusCode> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn venv() -> String {
+pub fn venv() -> String {
     if let Ok(version) = std::env::var("PYTHON_VERSION")
         && let Some((minor, _)) = version.rsplit_once('.')
         && minor.bytes().all(|b| b.is_ascii_digit() || b == b'.')

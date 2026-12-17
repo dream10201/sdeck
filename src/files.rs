@@ -69,10 +69,9 @@ pub fn check_task(root: &Path, t: &Task) -> Result<()> {
         script(name)?;
         ensure!(resolve(root, name)?.is_file(), "找不到脚本 {name}");
     }
-    ensure!(
-        t.cwd.is_empty() || resolve(root, &t.cwd)?.is_dir(),
-        "找不到工作目录"
-    );
+    for dir in &t.read_dirs {
+        ensure!(resolve(root, dir)?.is_dir(), "找不到授权目录 {dir}");
+    }
     Ok(())
 }
 
@@ -206,7 +205,8 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     let target = resolve(root, &path)?;
                     for t in &db.config.tasks {
                         ensure!(
-                            ![&t.path, &t.before, &t.after, &t.cwd].contains(&&path),
+                            ![&t.path, &t.before, &t.after].contains(&&path)
+                                && !t.read_dirs.contains(&path),
                             "任务「{}」正在使用此路径",
                             t.name
                         );
@@ -227,12 +227,10 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     );
                     let mut cfg = db.config.clone();
                     for task in &mut cfg.tasks {
-                        for s in [
-                            &mut task.path,
-                            &mut task.before,
-                            &mut task.after,
-                            &mut task.cwd,
-                        ] {
+                        for s in [&mut task.path, &mut task.before, &mut task.after]
+                            .into_iter()
+                            .chain(&mut task.read_dirs)
+                        {
                             if s == &path || s.starts_with(&format!("{path}/")) {
                                 s.replace_range(..path.len(), &to);
                             }
@@ -340,7 +338,7 @@ fn unpack(bytes: Bytes, dir: &Path, restore: bool) -> Result<Option<Config>> {
         budget -= text.len();
         if config {
             ensure!(cfg.is_none(), "配置重复");
-            cfg = Some(Config::decode(&text)?);
+            cfg = Some(serde_json::from_str(&text)?);
         } else {
             let dest = resolve(dir, path)?;
             fs::create_dir_all(dest.parent().unwrap())?;

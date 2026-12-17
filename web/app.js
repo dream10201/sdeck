@@ -290,22 +290,59 @@ function tasks() {
   })
   return (
     title('调度管理', `共 ${cfg.tasks.length} 个脚本任务 · UTC${state.zone}`, add('新建脚本任务')) +
+    (state.landlock
+      ? ''
+      : '<p class="danger" role="alert">无法使用 Landlock ABI 3，已阻止脚本运行。请检查宿主机内核与容器安全策略。</p>') +
     `<section class="panel">${toolbar(statusFilter({ enabled: '已启用', disabled: '已停用', running: '运行中' }) + batch, '搜索任务、脚本或备注…')}
     ${table(['<input type="checkbox" id="pickAll" aria-label="选择本页">', '任务 / 脚本', '计划 / 下次执行', '最近执行', '启用', '操作'], data, '暂无任务，点击「新建脚本任务」开始') + pages(list.length)}</section>`
+  )
+}
+function variableTags() {
+  return [...new Set(cfg.variables.flatMap((v) => v.tags))].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+}
+function tagSelect(id, current = '', tags = variableTags()) {
+  return `<select id="${id}" aria-label="按标签筛选"><option value="">全部标签</option>${options(tags, current)}</select>`
+}
+const showTags = (tags) => tags.map((tag) => `<span class="chip">${html(tag)}</span>`).join('')
+const parseTags = (value) => [
+  ...new Set(
+    value
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  ),
+]
+function editTags() {
+  const tags = variableTags()
+  modal(
+    '管理变量标签',
+    `<small>修改名称会同步更新所有带该标签的变量。清空名称可移除标签，已授权的变量不变。</small>${tags.map((tag, i) => field(html(tag) + ' · ' + cfg.variables.filter((v) => v.tags.includes(tag)).length + ' 个变量', 'label' + i, tag)).join('')}`,
+    async (data) => {
+      const changes = new Map(tags.map((tag, i) => [tag, data['label' + i].trim()]))
+      const next = structuredClone(cfg)
+      for (const v of next.variables) v.tags = [...new Set(v.tags.map((t) => changes.get(t)).filter(Boolean))]
+      filter = ''
+      return persist(next, formRevision)
+    },
   )
 }
 function resources() {
   const env = page === 'variables'
   const label = env ? '变量' : '通知渠道'
-  const list = cfg[page].filter((v) => matches(v.name, v.note))
-  const head = env ? ['名称', '值', '状态', '操作'] : ['渠道名称', '服务', '触发条件', '状态', '操作']
+  const tags = env ? variableTags() : []
+  const tagged = tags.length > 0
+  if (env && !tags.includes(filter)) filter = ''
+  const list = cfg[page].filter(
+    (v) => matches(v.name, v.note, ...(v.tags || [])) && (!env || !filter || v.tags.includes(filter)),
+  )
+  const head = env ? ['变量名称', '标签', '状态', '操作'] : ['渠道名称', '服务', '触发条件', '状态', '操作']
   const rows = slice(list).map((v) => {
     const key = v.id || v.name,
       enabled = v.enabled ? '<span class="badge success">已启用</span>' : '<small>已停用</small>'
     return env
       ? [
           `<b>${html(v.name)}</b><small>${html(v.note)}</small>`,
-          v.secret ? icon('lock') + ' ••••••' : html(v.value),
+          showTags(v.tags) || '<small>—</small>',
           enabled,
           tools(key),
         ]
@@ -320,10 +357,10 @@ function resources() {
   return (
     title(
       labels[page],
-      env ? '新任务默认读取所有已启用的变量和机密。机密值不回显。' : '按执行结果和日志内容推送消息。',
-      add('新建' + label),
+      env ? '变量值加密保存，只有已授权的任务能读取启用的变量。' : '按执行结果和日志内容推送消息。',
+      (tagged ? btn('editTags', '管理标签') : '') + add('新建' + label),
     ) +
-    `<section class="panel">${toolbar() + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
+    `<section class="panel">${toolbar(tagged ? tagSelect('filter', filter, tags) : '', env ? '搜索名称、备注或标签…' : '搜索渠道名称…') + table(head, rows, '暂无' + label) + pages(list.length)}</section>`
   )
 }
 function records(data) {
@@ -388,7 +425,7 @@ function settings() {
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
-  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、系统库清单和通知配置。机密及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
+  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、系统库清单和通知配置。变量值及通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
   ${panel('关于 SDeck', `<div class="body"><p>基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> 重构</p><small>Copyright 2025 engigu · Apache License 2.0</small><a href="https://github.com/dream10201/sdeck">查看项目 →</a></div>`)}
   </div>`
   )
@@ -533,8 +570,54 @@ function setItem(section, key, item) {
   else list[index] = item
   return persist(next, formRevision)
 }
+function variablePicker(selected) {
+  if (!cfg.variables.length) return '<small>暂无环境变量。任务默认不注入任何面板变量。</small>'
+  return `<div class="vars">
+    <div class="row"><input type="search" id="varSearch" aria-label="搜索变量" placeholder="搜索变量名、备注…">${tagSelect('varTag')}</div>
+    <div class="row"><button type="button" id="pickVars">全选筛选结果</button><button type="button" id="clearVars">取消筛选结果</button><small id="varStats" aria-live="polite"></small></div>
+    <div class="varList">${cfg.variables.map((v) => `<label><input type="checkbox" name="vars" value="${html(v.name)}" ${selected.includes(v.name) ? 'checked' : ''}><span><b>${html(v.name)}</b>${v.enabled ? '' : ' · 已停用'}<small>${html(v.note)}</small></span><span>${showTags(v.tags)}</span></label>`).join('')}<p hidden>没有匹配的变量</p></div>
+    <small>仅保存勾选的变量，新增同标签变量不会自动授权。停用的变量不会注入。</small></div>`
+}
+function bindVariables() {
+  const search = $('#varSearch')
+  if (!search) return
+  const tag = $('#varTag'),
+    boxes = $$('input[name=vars]', form),
+    vars = cfg.variables
+  function update(select) {
+    const query = search.value.trim().toLowerCase()
+    let visible = 0,
+      checked = 0,
+      eligible = 0,
+      removable = 0
+    boxes.forEach((box, i) => {
+      const v = vars[i]
+      const match =
+        (!tag.value || v.tags.includes(tag.value)) && (v.name + ' ' + v.note).toLowerCase().includes(query)
+      box.parentElement.hidden = !match
+      if (match) {
+        visible++
+        if (select === false || (select === true && v.enabled)) box.checked = select
+        if (box.checked) removable++
+        else if (v.enabled) eligible++
+      }
+      if (box.checked) checked++
+    })
+    $('#varStats').textContent = `匹配 ${visible} · 已选 ${checked}`
+    $('#varCount').textContent = checked
+    $('#pickVars').disabled = !eligible
+    $('#clearVars').disabled = !removable
+    $('.varList p').hidden = !!visible
+  }
+  search.oninput = tag.onchange = $('.varList').onchange = () => update()
+  $('#pickVars').onclick = () => update(true)
+  $('#clearVars').onclick = () => update(false)
+  update()
+}
 async function taskModal(key, copy = false, path = '') {
-  const scripts = (await api('files')).filter((s) => /\.(py|js|cjs|mjs)$/.test(s))
+  const entries = await api('files')
+  const dirs = entries.filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1))
+  const scripts = entries.filter((s) => /\.(py|js|cjs|mjs)$/.test(s))
   if (!scripts.length) {
     modal(
       '新建脚本任务',
@@ -548,7 +631,8 @@ async function taskModal(key, copy = false, path = '') {
     name: '',
     path: path || scripts[0],
     enabled: true,
-    vars: null,
+    vars: [],
+    read_dirs: [],
     args: [],
     cron: '0 9 * * *',
     interval: 30,
@@ -576,20 +660,13 @@ async function taskModal(key, copy = false, path = '') {
     <div class="pair" id="plan">${field('Cron · 5 或 6 段', 'cron', mode === 'cron' ? t.cron : '0 9 * * *') + select('快捷填入', 'preset', presets, '')}</div>
     ${field('备注', 'note', t.note)}
     <div class="row">${check('启用', 'enabled', t.enabled) + check('置顶', 'pinned', t.pinned) + check('允许并行', 'parallel', t.parallel)}</div>
-    <details><summary>参数与环境变量</summary><div class="stack">
+    <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(copy ? [] : t.vars)}</div></details>
+    <details><summary>脚本参数与目录权限</summary><div class="stack">
     <label>脚本参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
-    ${field('工作目录', 'cwd', t.cwd, 'placeholder="默认使用脚本根目录"')}
-    ${
-      t.vars === null
-        ? '<small>自动注入全部已启用的变量和机密。</small>'
-        : check('沿用此任务原有的变量范围', 'limited', true) +
-          many(
-            '指定变量与机密',
-            'vars',
-            cfg.variables.map((v) => v.name),
-            t.vars,
-          )
-    }</div></details>
+    ${field('工作子目录', 'cwd', t.cwd, 'placeholder="相对于此任务的独立工作目录"')}
+    <small>任务独享可写工作区。脚本只读，授权目录及其子目录中的文件对本任务可见。</small>
+    ${many('额外只读目录', 'read_dirs', dirs, copy ? [] : t.read_dirs)}
+    </div></details>
     <details><summary>重试与执行策略</summary><div class="stack">
     <div class="pair">${num('重试次数', 'retries', t) + num('重试间隔（秒）', 'interval', t) + num('随机延迟上限（秒）', 'jitter', t) + num('保留记录 · 0 使用全局上限', 'keep', t)}
     ${select('前置脚本', 'before', optional, t.before) + select('后置脚本', 'after', optional, t.after)}</div></div></details>`,
@@ -599,7 +676,8 @@ async function taskModal(key, copy = false, path = '') {
         id: copy ? uid() : t.id,
         cron: v.mode === 'manual' ? '' : v.mode === 'startup' ? '@startup' : v.cron.trim(),
         args: v.args ? v.args.split(/\r?\n/) : [],
-        vars: fd.has('limited') ? fd.getAll('vars') : null,
+        vars: fd.getAll('vars'),
+        read_dirs: fd.getAll('read_dirs'),
       }
       for (const k of ['path', 'name', 'note', 'cwd', 'before', 'after']) task[k] = v[k].trim()
       for (const k of ['retries', 'timeout', 'interval', 'keep', 'jitter']) task[k] = Number(v[k])
@@ -608,11 +686,7 @@ async function taskModal(key, copy = false, path = '') {
     },
   )
   const f = form.elements
-  if (f.limited)
-    f.limited.onchange = () => {
-      const scope = $('fieldset', form)
-      if (scope) scope.hidden = !f.limited.checked
-    }
+  bindVariables()
   f.mode.onchange = () => {
     f.cron.required = f.mode.value === 'cron'
     $('#plan').hidden = !f.cron.required
@@ -627,21 +701,40 @@ function resourceModal(key) {
   const item = cfg[section].find((v) => keyOf(v) === key)
   const action = item ? '编辑' : '新建'
   if (section === 'variables') {
-    const v = item || { enabled: true }
+    const v = item || { enabled: true, tags: [] }
     modal(
       action + '变量',
       field('名称', 'name', v.name, 'required pattern="[A-Za-z_][A-Za-z0-9_]*" ' + (item ? 'readonly' : '')) +
-        `<label>值${v.secret ? ' · 留空保持原机密' : ''}<textarea rows="4" name="value" spellcheck="false">${html(v.value)}</textarea></label>` +
+        `<label>变量值${item ? ' · 留空保持原值' : ''}<textarea rows="3" name="value" spellcheck="false" autocomplete="off" ${item ? '' : 'required'}></textarea></label>` +
+        field('标签 · 用逗号分隔', 'labels', v.tags.join(', '), 'placeholder="例如：日报，财务"') +
+        `<div class="row tagChoices">${variableTags()
+          .map((t) => `<button type="button" aria-pressed="${v.tags.includes(t)}">${html(t)}</button>`)
+          .join('')}</div>` +
         field('备注', 'note', v.note) +
-        `<div class="row">${check('作为机密保存', 'secret', v.secret) + check('启用', 'enabled', v.enabled)}</div>`,
+        check('启用', 'enabled', v.enabled),
       (data, fd) =>
         setItem(section, key, {
-          ...data,
-          secret: fd.has('secret'),
+          name: data.name,
+          note: data.note,
           enabled: fd.has('enabled'),
-          value: v.secret && fd.has('secret') && !data.value ? null : data.value,
+          value: data.value || null,
+          tags: parseTags(data.labels),
         }),
     )
+    const input = form.elements.labels
+    const buttons = $$('.tagChoices button', form)
+    input.oninput = () => {
+      const tags = parseTags(input.value)
+      for (const button of buttons)
+        button.setAttribute('aria-pressed', String(tags.includes(button.textContent)))
+    }
+    for (const button of buttons)
+      button.onclick = () => {
+        const tags = new Set(parseTags(input.value))
+        if (!tags.delete(button.textContent)) tags.add(button.textContent)
+        input.value = [...tags].join(', ')
+        input.oninput()
+      }
   } else if (section === 'channels') {
     const c = item || {
       id: uid(),
@@ -804,7 +897,7 @@ async function remove(keys) {
   const next = structuredClone(cfg)
   const keep = (v) => !keys.includes(keyOf(v))
   next[page] = next[page].filter(keep)
-  if (page === 'variables') for (const t of next.tasks) if (t.vars) t.vars = t.vars.filter(keep)
+  if (page === 'variables') for (const t of next.tasks) t.vars = t.vars.filter(keep)
   if (page === 'tasks')
     for (const c of next.channels) {
       const was = c.tasks.length
@@ -873,6 +966,8 @@ async function action(act, id) {
       return resourceModal()
     case 'libraries':
       return systemLibraries()
+    case 'editTags':
+      return editTags()
     case 'edit':
       return resourceModal(id)
     case 'delete':

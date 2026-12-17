@@ -126,12 +126,13 @@ struct Execution {
     task: Task,
     root: PathBuf,
     env: Vec<(String, String)>,
-    secrets: Vec<String>,
+    masks: Vec<String>,
     output: Buffer,
     progress: watch::Sender<bool>,
 }
 
 async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
+    sandbox::abi()?;
     let handle = app.clone();
     let (rid,run,stop)=app.query(move|db|{
         let task=db.config.tasks.iter().find(|t|t.id==id).context("任务不存在")?.clone();
@@ -142,18 +143,14 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
             ensure!(!busy,"{} 正在执行",task.name);
         }
         let mut env=vec![];
-        let mut secrets=vec![];
-        for v in db.config.variables.iter().filter(|v| {
-            v.enabled && task.vars.as_ref().is_none_or(|names| names.contains(&v.name))
-        }) {
-            let value=v.value.as_deref().context("变量值缺失")?;
-            if v.secret {
-                let plain=db.key.open(&v.name,value)?;
-                secrets.push(plain.clone());
-                env.push((v.name.clone(),plain));
-            }else{env.push((v.name.clone(),value.to_owned()))}
+        let mut masks=vec![];
+        for v in db.config.variables.iter().filter(|v|task.allows(v)){
+            let value=db.key.open(&v.name,v.value.as_deref().context("变量值缺失")?)?;
+            masks.push(value.clone());
+            env.push((v.name.clone(),value));
         }
-        secrets.sort_by_key(|s|std::cmp::Reverse(s.len()));
+        masks.sort_unstable_by(|a,b|b.len().cmp(&a.len()).then(a.cmp(b)));
+        masks.dedup();
         let mut jobs=handle.jobs.lock().unwrap();
         ensure!(jobs.len()<16,"已有 16 个任务运行中");
         db.sql.execute("INSERT INTO logs.runs(task,name,started,duration,status,source) VALUES(?,?,unixepoch(),0,'running',?)",(&id,&task.name,source))?;
@@ -162,7 +159,7 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
         let (progress,rx)=watch::channel(false);
         let output=Buffer::default();
         jobs.insert(rid,Job{cancel,text:output.clone(),progress:rx});
-        Ok((rid,Execution{task,root:db.root.clone(),env,secrets,output,progress},stop))
+        Ok((rid,Execution{task,root:db.root.clone(),env,masks,output,progress},stop))
     }).await?;
     app.changed();
     tokio::spawn(finish(app.clone(), rid, run, stop, source));
@@ -238,35 +235,35 @@ impl Drop for Group {
     }
 }
 
-fn redact(pending: &mut Vec<u8>, secrets: &[String], finished: bool) -> String {
+fn redact(pending: &mut Vec<u8>, masks: &[String], finished: bool) -> String {
     let valid = match std::str::from_utf8(pending) {
         Err(e) if !finished && e.error_len().is_none() => e.valid_up_to(),
         _ => pending.len(),
     };
     let mut text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-    for secret in secrets {
-        if text.contains(secret) {
-            text = text.replace(secret, "••••");
+    pending.drain(..valid);
+    for value in masks {
+        // Environment values cannot contain NUL. A later match must not expand a mask.
+        if text.contains(value) {
+            text = text.replace(value, "\0");
+        }
+        if !finished {
+            let max = value.len().saturating_sub(1).min(text.len());
+            if let Some(n) = (1..=max)
+                .rev()
+                .find(|&n| text.as_bytes().ends_with(&value.as_bytes()[..n]))
+            {
+                let split = text.len() - n;
+                pending.splice(..0, text[split..].bytes());
+                text.truncate(split);
+            }
         }
     }
-    pending.drain(..valid);
-    if !finished {
-        // A pipe read may end in the middle of a secret or a UTF-8 code point.
-        let hold = secrets
-            .iter()
-            .filter_map(|s| {
-                let max = s.len().saturating_sub(1).min(text.len());
-                (1..=max)
-                    .rev()
-                    .find(|&n| text.as_bytes().ends_with(&s.as_bytes()[..n]))
-            })
-            .max()
-            .unwrap_or(0);
-        let split = text.len() - hold;
-        pending.splice(..0, text[split..].bytes());
-        text.truncate(split);
+    if text.contains('\0') {
+        text.replace('\0', "••••")
+    } else {
+        text
     }
-    text
 }
 
 impl Execution {
@@ -284,7 +281,7 @@ impl Execution {
     }
 
     fn flush(&self, pending: &mut Vec<u8>, finished: bool) {
-        let text = redact(pending, &self.secrets, finished);
+        let text = redact(pending, &self.masks, finished);
         if !text.is_empty() {
             self.append(&text);
         }
@@ -297,23 +294,33 @@ impl Execution {
             let mut p = if env_python.is_file() {
                 Command::new(env_python)
             } else {
-                Command::new("python3")
+                Command::new(sandbox::runtime("python3")?)
             };
             p.args(["-u", "-B"]);
             p
         } else {
-            Command::new("node")
+            Command::new(sandbox::runtime("node")?)
         };
+        let work = files::resolve(&app.data, &format!("work/{}", self.task.id))?;
         let cwd = if self.task.cwd.is_empty() {
-            self.root.clone()
+            work.clone()
         } else {
-            files::resolve(&self.root, &self.task.cwd)?
+            files::resolve(&work, &self.task.cwd)?
         };
+        std::fs::create_dir_all(&cwd)?;
+        let dirs = self
+            .task
+            .read_dirs
+            .iter()
+            .map(|d| files::resolve(&self.root, d))
+            .collect::<Result<Vec<_>>>()?;
+        sandbox::apply(&mut cmd, &app.data, &work, &file, &dirs).context("无法启用脚本隔离")?;
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
         cmd.env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", &self.root)
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", &work)
+            .env("TMPDIR", &work)
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
             .env("NODE_PATH", app.data.join("node_modules"))
@@ -328,7 +335,7 @@ impl Execution {
         if main {
             cmd.args(&self.task.args);
         }
-        let mut child = cmd.spawn().context("无法启动脚本")?;
+        let mut child = cmd.spawn().context("无法在隔离环境中启动脚本")?;
         drop(cmd);
         let group = Group(child.id().unwrap() as i32);
         let mut buf = [0u8; 8192];
@@ -413,7 +420,7 @@ impl Execution {
                 Ok(Ok(true)) => return "success",
                 Ok(Ok(false)) => "failure",
                 Ok(Err(e)) => {
-                    self.append(&format!("\n[{e}]\n"));
+                    self.append(&format!("\n[{e:#}]\n"));
                     "failure"
                 }
                 Err(_) => {
@@ -531,15 +538,317 @@ mod tests {
     }
 
     #[test]
-    fn split_secret_never_reaches_live_output() {
+    fn split_variable_never_reaches_live_output() {
         let input = "start◈abc密码123◈end".as_bytes();
-        let secrets = vec!["abc密码123".into()];
+        let masks = vec!["abc密码123".into(), "abc".into(), "•".into()];
         for split in 0..input.len() {
             let mut buf = input[..split].to_vec();
-            let mut log = redact(&mut buf, &secrets, false);
+            let mut log = redact(&mut buf, &masks, false);
             buf.extend_from_slice(&input[split..]);
-            log.push_str(&redact(&mut buf, &secrets, true));
+            log.push_str(&redact(&mut buf, &masks, true));
             assert_eq!(log, "start◈••••◈end");
         }
+    }
+
+    #[tokio::test]
+    async fn script_and_children_have_a_private_work_directory() -> Result<()> {
+        use std::fs;
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let work = dir.join("work");
+        let common = dir.join("common");
+        let source = dir.join("script");
+        fs::create_dir_all(&work)?;
+        fs::create_dir(&common)?;
+        fs::write(&source, "own\n")?;
+        fs::write(common.join("input"), "shared\n")?;
+        for f in ["other", "key", "sdeck.db"] {
+            fs::write(dir.join(f), "private\n")?;
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear().current_dir(&work).arg("-c").arg(
+            r#"
+            set -eu
+            read own < ../script
+            read shared < ../common/input
+            echo "$own $shared" > result
+            for f in ../other ../key ../sdeck.db; do
+                if read denied < "$f"; then exit 1; fi
+                if /bin/sh -c 'read denied < "$1"' child "$f"; then exit 2; fi
+            done
+            for f in ../script ../common/input ../other; do
+                if echo bad > "$f"; then exit 3; fi
+            done
+            exit 0
+        "#,
+        );
+        let result = sandbox::apply(&mut cmd, &dir, &work, &source, &[common]);
+        if sandbox::abi().is_ok() {
+            result?;
+            let out = cmd.output().await?;
+            assert!(
+                out.status.success(),
+                "{:?} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(fs::read_to_string(work.join("result"))?, "own shared\n");
+            assert_eq!(fs::read_to_string(&source)?, "own\n");
+        } else {
+            assert!(result.is_err());
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+pub(crate) mod sandbox {
+    use anyhow::{Context, Result, ensure};
+    use std::{
+        fs::OpenOptions,
+        io,
+        os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::fs::OpenOptionsExt,
+        },
+        path::{Path, PathBuf},
+    };
+    use tokio::process::Command;
+
+    const EXEC: u64 = 1;
+    const WRITE: u64 = 1 << 1;
+    const READ: u64 = 1 << 2;
+    const TREE: u64 = READ | (1 << 3);
+    const TRUNCATE: u64 = 1 << 14;
+    const WORK: u64 =
+        TREE | WRITE | TRUNCATE | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 13);
+
+    #[repr(C, packed)]
+    struct PathRule {
+        access: u64,
+        fd: libc::c_int,
+    }
+
+    pub fn abi() -> Result<i64> {
+        let version = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1) };
+        ensure!(
+            version >= 3,
+            "需要 Linux Landlock ABI 3 或更高版本，请检查内核及容器安全策略"
+        );
+        Ok(version)
+    }
+
+    struct Rules(OwnedFd);
+    impl Rules {
+        fn new(version: i64) -> io::Result<Self> {
+            let fs = match version {
+                3 | 4 => (1u64 << 15) - 1,
+                5..=8 => (1u64 << 16) - 1,
+                _ => (1u64 << 17) - 1,
+            };
+            // ABI 6 adds the abstract UNIX socket and signal scopes.
+            let attr = [fs, 0, 3];
+            let len: usize = if version >= 6 { 24 } else { 8 };
+            let fd =
+                unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, attr.as_ptr(), len, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+        }
+
+        fn allow(&self, path: &Path, access: u64) -> io::Result<()> {
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH | libc::O_CLOEXEC)
+                .open(path)?;
+            let rule = PathRule {
+                access,
+                fd: file.as_raw_fd(),
+            };
+            if unsafe {
+                libc::syscall(libc::SYS_landlock_add_rule, self.0.as_raw_fd(), 1, &rule, 0)
+            } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+    }
+
+    // Landlock does not cover ownership, mode and timestamp changes.
+    fn filter(version: i64) -> Vec<libc::sock_filter> {
+        use libc::*;
+        #[cfg(target_arch = "x86_64")]
+        const ARCH: u32 = 0xc000003e;
+        #[cfg(target_arch = "aarch64")]
+        const ARCH: u32 = 0xc00000b7;
+        const FCHMODAT2: c_long = 452;
+        const SETXATTRAT: c_long = 463;
+        const REMOVEXATTRAT: c_long = 466;
+        let denied = [
+            SYS_fchmod,
+            SYS_fchmodat,
+            FCHMODAT2,
+            SYS_fchown,
+            SYS_fchownat,
+            SYS_utimensat,
+            SYS_setxattr,
+            SYS_lsetxattr,
+            SYS_fsetxattr,
+            SETXATTRAT,
+            SYS_removexattr,
+            SYS_lremovexattr,
+            SYS_fremovexattr,
+            REMOVEXATTRAT,
+            SYS_ptrace,
+            SYS_process_vm_readv,
+            SYS_process_vm_writev,
+            SYS_pidfd_getfd,
+            SYS_io_uring_setup,
+            SYS_setsid,
+            SYS_setpgid,
+            #[cfg(target_arch = "x86_64")]
+            SYS_chmod,
+            #[cfg(target_arch = "x86_64")]
+            SYS_chown,
+            #[cfg(target_arch = "x86_64")]
+            SYS_lchown,
+            #[cfg(target_arch = "x86_64")]
+            SYS_utime,
+            #[cfg(target_arch = "x86_64")]
+            SYS_utimes,
+            #[cfg(target_arch = "x86_64")]
+            SYS_futimesat,
+        ];
+        let op = |code: u32, jt, jf, k| sock_filter {
+            code: code as u16,
+            jt,
+            jf,
+            k,
+        };
+        let reject = op(BPF_RET, 0, 0, SECCOMP_RET_ERRNO | EPERM as u32);
+        let mut program = vec![
+            op(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+            op(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, ARCH),
+            reject,
+            op(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+            op(BPF_JMP | BPF_JGE | BPF_K, 0, 1, 0x40000000),
+            reject,
+        ];
+        let signals = [
+            SYS_kill,
+            SYS_tkill,
+            SYS_tgkill,
+            SYS_pidfd_send_signal,
+            SYS_rt_sigqueueinfo,
+            SYS_rt_tgsigqueueinfo,
+        ];
+        for &nr in denied.iter().chain(signals.iter().filter(|_| version < 6)) {
+            program.push(op(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, nr as u32));
+            program.push(reject);
+        }
+        program.push(op(BPF_RET, 0, 0, SECCOMP_RET_ALLOW));
+        program
+    }
+
+    pub fn runtime(name: &str) -> Result<PathBuf> {
+        let path = std::env::var_os("PATH").context("未配置 PATH")?;
+        std::env::split_paths(&path)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(name))
+            .find(|p| p.is_file())
+            .with_context(|| format!("找不到 {name}"))
+    }
+
+    pub fn apply(
+        cmd: &mut Command,
+        data: &Path,
+        work: &Path,
+        script: &Path,
+        dirs: &[PathBuf],
+    ) -> Result<()> {
+        let version = abi()?;
+        let rules = Rules::new(version)?;
+        let program = Path::new(cmd.as_std().get_program());
+        rules.allow(program, READ | EXEC)?;
+        rules.allow(script, READ)?;
+        rules.allow(work, WORK)?;
+        for path in dirs {
+            rules.allow(path, TREE)?;
+        }
+        for name in [
+            "/usr/lib",
+            "/usr/lib64",
+            "/usr/local/lib",
+            "/usr/share/zoneinfo",
+            "/usr/share/ca-certificates",
+            "/etc/ssl/certs",
+        ] {
+            let path = Path::new(name);
+            if path.is_dir() {
+                ensure!(!data.starts_with(path), "数据目录与系统运行库重叠");
+                rules.allow(path, TREE | EXEC)?;
+            }
+        }
+        for name in [
+            "/etc/ld.so.cache",
+            "/etc/localtime",
+            "/etc/hosts",
+            "/etc/host.conf",
+            "/etc/resolv.conf",
+            "/etc/nsswitch.conf",
+            "/etc/gai.conf",
+            "/etc/ssl/openssl.cnf",
+            "/dev/urandom",
+            "/dev/random",
+        ] {
+            let path = Path::new(name);
+            if path.try_exists()? {
+                rules.allow(path, READ)?;
+            }
+        }
+        rules.allow(Path::new("/dev/null"), READ | WRITE)?;
+        let manifest = data.join("package.json");
+        if manifest.is_file() {
+            ensure!(!manifest.is_symlink(), "依赖清单不能是符号链接");
+            rules.allow(&manifest, READ)?;
+        }
+        for path in [
+            data.join("node_modules"),
+            data.join(crate::packages::venv()),
+        ] {
+            if path.is_dir() {
+                ensure!(!path.is_symlink(), "依赖根目录不能是符号链接");
+                rules.allow(&path, TREE | EXEC)?;
+            }
+        }
+        let mut program = filter(version);
+        // No allocation or locking is permitted between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let header = [0x20080522u32, 0];
+                let caps = [0u32; 6];
+                let filter = libc::sock_fprog {
+                    len: program.len() as u16,
+                    filter: program.as_mut_ptr(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
+                    || libc::syscall(libc::SYS_capset, header.as_ptr(), caps.as_ptr()) < 0
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) < 0
+                    || libc::syscall(libc::SYS_landlock_restrict_self, rules.0.as_raw_fd(), 0) < 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &filter) < 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(())
     }
 }

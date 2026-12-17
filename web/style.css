@@ -885,6 +885,65 @@ fieldset .check {
 summary {
   color: var(--blue);
 }
+.chip,
+.tagChoices button {
+  display: inline-block;
+  padding: 3px 9px;
+  margin: 2px;
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.chip,
+.tagChoices button[aria-pressed='true'] {
+  color: var(--blue);
+  background: var(--tint);
+}
+.tagChoices:empty {
+  display: none;
+}
+.vars {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.vars input[type='search'] {
+  flex: 2 1 140px;
+}
+.vars select {
+  flex: 1 1 110px;
+}
+.vars button:disabled {
+  cursor: default;
+}
+.varList {
+  max-height: min(30dvh, 260px);
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+}
+.varList label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) fit-content(45%);
+  align-items: center;
+  padding: 10px;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.varList label + label {
+  border-top: 1px solid var(--line);
+}
+.varList small {
+  display: block;
+}
+.varList label:has(:checked) {
+  background: var(--soft);
+}
+.varList p {
+  padding: 14px;
+  text-align: center;
+}
 #log {
   max-height: 58dvh;
   min-height: 220px;

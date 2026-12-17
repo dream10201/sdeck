@@ -38,11 +38,20 @@ pub struct Task {
     pub interval: u64,
     pub jitter: u64,
     pub args: Vec<String>,
-    pub vars: Option<Vec<String>>,
+    #[serde(default)]
+    pub vars: Vec<String>,
     pub before: String,
     pub after: String,
     pub cwd: String,
+    #[serde(default)]
+    pub read_dirs: Vec<String>,
     pub keep: u32,
+}
+
+impl Task {
+    pub fn allows(&self, var: &Variable) -> bool {
+        var.enabled && self.vars.contains(&var.name)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,7 +59,8 @@ pub struct Task {
 pub struct Variable {
     pub name: String,
     pub value: Option<String>,
-    pub secret: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub enabled: bool,
     pub note: String,
 }
@@ -120,33 +130,6 @@ fn unique<'a>(items: impl Iterator<Item = &'a str>) -> bool {
 }
 
 impl Config {
-    pub fn decode(body: &str) -> Result<Self> {
-        let mut config: serde_json::Value = serde_json::from_str(body)?;
-        if let Some(fields) = config.as_object_mut()
-            && fields.remove("tags").is_some()
-        {
-            for key in ["tasks", "variables"] {
-                if let Some(items) = fields.get_mut(key).and_then(|v| v.as_array_mut()) {
-                    for item in items.iter_mut().filter_map(|v| v.as_object_mut()) {
-                        item.remove("tags");
-                        if item.remove("all_vars") == Some(json!(true)) {
-                            item.remove("vars");
-                        }
-                    }
-                }
-            }
-            if let Some(items) = fields.get_mut("channels").and_then(|v| v.as_array_mut()) {
-                items.retain_mut(|c| {
-                    if let Some(fields) = c.as_object_mut() {
-                        fields.remove("target");
-                    }
-                    matches!(c["kind"].as_str(), Some("webhook" | "wecom"))
-                });
-            }
-        }
-        Ok(serde_json::from_value(config)?)
-    }
-
     fn validate(&self) -> Result<()> {
         ensure!(
             (1..=8760).contains(&self.session_hours)
@@ -167,6 +150,11 @@ impl Config {
                 identifier(&v.name)
                     && !v.name.contains('-')
                     && !v.name.starts_with(|c: char| c.is_ascii_digit())
+                    && v.tags.len() <= 64
+                    && unique(v.tags.iter().map(String::as_str))
+                    && v.tags
+                        .iter()
+                        .all(|tag| !tag.contains([',', '，']) && !tag.chars().any(char::is_control))
                     && v.value
                         .as_ref()
                         .is_some_and(|v| !v.contains('\0') && v.len() <= 90000),
@@ -185,9 +173,9 @@ impl Config {
                     && t.jitter <= 86400
                     && t.keep <= 100000
                     && t.args.iter().all(|a| !a.contains('\0'))
+                    && unique(t.vars.iter().map(String::as_str))
                     && t.vars
                         .iter()
-                        .flatten()
                         .all(|s| self.variables.iter().any(|v| &v.name == s)),
                 "任务 {} 配置无效",
                 t.name
@@ -198,6 +186,13 @@ impl Config {
                 }
             }
             files::script(&t.path)?;
+            ensure!(
+                t.read_dirs.len() <= 128 && unique(t.read_dirs.iter().map(String::as_str)),
+                "只读目录重复或过多"
+            );
+            for dir in &t.read_dirs {
+                files::validate(dir)?;
+            }
             if !t.cwd.is_empty() {
                 files::validate(&t.cwd)?;
             }
@@ -247,7 +242,7 @@ impl Cipher {
     fn seal(&self, id: &str, value: &str) -> Result<String> {
         ensure!(
             !value.is_empty() && !value.contains('\0') && value.len() <= 65536,
-            "机密为空或过长"
+            "加密内容为空或过长"
         );
         let nonce = auth::random::<12>();
         let mut bytes = value.as_bytes().to_vec();
@@ -261,7 +256,7 @@ impl Cipher {
         Ok(B64.encode([nonce.as_slice(), &bytes].concat()))
     }
     pub fn open(&self, id: &str, value: &str) -> Result<String> {
-        let err = || anyhow!("机密解密失败，请检查数据密钥");
+        let err = || anyhow!("数据解密失败，请检查数据密钥");
         let mut bytes = B64.decode(value).map_err(|_| err())?;
         ensure!(bytes.len() >= 28, "密文无效");
         let (nonce, encrypted) = bytes.split_at_mut(12);
@@ -322,7 +317,7 @@ impl Store {
         let (config, root) = match row {
             Some((body, dir)) => {
                 ensure!(identifier(&dir), "脚本目录异常");
-                (Config::decode(&body)?, data.join(dir))
+                (serde_json::from_str(&body)?, data.join(dir))
             }
             None => (Config::default(), data.join("scripts")),
         };
@@ -340,7 +335,7 @@ impl Store {
 
     pub fn check(&self, cfg: &Config) -> Result<()> {
         cfg.validate()?;
-        for v in cfg.variables.iter().filter(|v| v.secret) {
+        for v in &cfg.variables {
             self.key.open(&v.name, v.value.as_deref().unwrap())?;
         }
         for c in &cfg.channels {
@@ -371,14 +366,14 @@ impl Store {
     }
     fn update(&mut self, mut cfg: Config, revision: u64) -> Result<()> {
         ensure!(revision == self.revision, "配置已更新，请刷新后再试");
-        for v in cfg.variables.iter_mut().filter(|v| v.secret) {
+        for v in &mut cfg.variables {
             v.value = match &v.value {
                 Some(s) => Some(self.key.seal(&v.name, s)?),
                 None => self
                     .config
                     .variables
                     .iter()
-                    .find(|x| x.secret && x.name == v.name)
+                    .find(|x| x.name == v.name)
                     .and_then(|x| x.value.clone()),
             };
         }
@@ -493,7 +488,7 @@ pub async fn state(
     let callback = app.auth.callback.clone();
     let data=app.query(move|db|{
         let mut config=db.config.clone();
-        for v in &mut config.variables {if v.secret{v.value=None}}
+        for v in &mut config.variables {v.value=None;}
         for c in &mut config.channels {c.url=None}
         let now=Local::now();
         let mut next=serde_json::Map::new();
@@ -517,7 +512,7 @@ pub async fn state(
         }
         let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
     }).await?;
     *cache = Some(Snapshot {
@@ -599,28 +594,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upgrade_keeps_existing_variable_access_and_supported_channels() -> Result<()> {
-        let mut old = serde_json::to_value(Config::default())?;
-        old.as_object_mut().unwrap().remove("system_packages");
-        old["tags"] = json!(["daily"]);
-        let mut task = json!({"id":"t","name":"job","path":"test.py","cron":"","enabled":true,
+    fn variable_grants_are_explicit_and_tags_are_not_grants() -> Result<()> {
+        let mut cfg = Config::default();
+        let task: Task = serde_json::from_value(
+            json!({"id":"t","name":"job","path":"test.py","cron":"","enabled":true,
             "parallel":false,"pinned":false,"note":"","timeout":0,"retries":0,"interval":0,
-            "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0});
-        let new: Task = serde_json::from_value(task.clone())?;
-        assert!(new.vars.is_none());
-        task["all_vars"] = json!(false);
-        task["vars"] = json!([]);
-        task["tags"] = json!(["daily"]);
-        old["tasks"] = json!([task]);
-        old["channels"] = json!([{"kind":"obsolete"},{"kind":"wecom","target":"","id":"c",
-            "name":"test","url":"encrypted","enabled":true,"trigger":"all","filter":"","template":"","tasks":[]}]);
-        let config = Config::decode(&old.to_string())?;
-        config.validate()?;
-        assert_eq!(config.tasks[0].vars, Some(Vec::new()));
-        assert_eq!(config.channels.len(), 1);
-        assert!(matches!(config.channels[0].kind, ChannelKind::Wecom));
-        old["tasks"][0]["all_vars"] = json!(true);
-        assert!(Config::decode(&old.to_string())?.tasks[0].vars.is_none());
+            "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0}),
+        )?;
+        assert!(task.vars.is_empty() && task.read_dirs.is_empty());
+        cfg.tasks.push(task);
+        for name in ["ONE", "TWO"] {
+            cfg.variables.push(Variable {
+                name: name.into(),
+                tags: vec!["daily".into()],
+                value: Some("test".into()),
+                enabled: true,
+                note: String::new(),
+            });
+        }
+        cfg.tasks[0].vars.push("ONE".into());
+        cfg.validate()?;
+        assert!(cfg.tasks[0].allows(&cfg.variables[0]));
+        assert!(!cfg.tasks[0].allows(&cfg.variables[1]));
+        cfg.variables[0].enabled = false;
+        assert!(!cfg.tasks[0].allows(&cfg.variables[0]));
+        cfg.tasks[0].vars.push("missing".into());
+        assert!(cfg.validate().is_err());
+        cfg.tasks[0].vars.clear();
+        cfg.tasks[0].read_dirs.push("../work".into());
+        assert!(cfg.validate().is_err());
         Ok(())
     }
 
@@ -654,17 +656,14 @@ mod tests {
     }
 
     #[test]
-    fn log_reset_preserves_config_messages_and_legacy_records() -> Result<()> {
+    fn log_reset_preserves_config_and_messages() -> Result<()> {
         let dir =
             std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
         let logs = dir.join("tmpfs");
         fs::create_dir(&dir)?;
         let mut db = Store::open(&dir, &logs)?;
-        db.sql.execute_batch(
-            "CREATE TABLE main.runs(id INTEGER PRIMARY KEY);
-            INSERT INTO main.runs VALUES(7);
-            INSERT INTO logs.runs(status) VALUES('success');",
-        )?;
+        db.sql
+            .execute_batch("INSERT INTO logs.runs(status) VALUES('success');")?;
         db.message("登录", "test")?;
         db.update(
             Config {
@@ -677,10 +676,46 @@ mod tests {
         fs::remove_dir_all(&logs)?;
         let db = Store::open(&dir, &logs)?;
         assert_eq!(db.config.page_size, 30);
-        let counts:(i64,i64,i64)=db.sql.query_row(
-            "SELECT (SELECT count(*) FROM logs.runs),(SELECT id FROM main.runs),(SELECT count(*) FROM messages)",
-            [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        assert_eq!(counts, (0, 7, 1));
+        let counts: (i64, i64) = db.sql.query_row(
+            "SELECT (SELECT count(*) FROM logs.runs),(SELECT count(*) FROM messages)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(counts, (0, 1));
+        drop(db);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn variable_values_remain_encrypted_on_tag_changes() -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir(&dir)?;
+        let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
+        let mut config = Config::default();
+        let value = "test-token-value";
+        config.variables.push(Variable {
+            name: "TOKEN".into(),
+            value: Some(value.into()),
+            note: String::new(),
+            enabled: true,
+            tags: vec![],
+        });
+        db.update(config, db.revision)?;
+        let mut edited = db.config.clone();
+        edited.variables[0].value = None;
+        edited.variables[0].tags.push("test".into());
+        db.update(edited, db.revision)?;
+        let stored: String = db
+            .sql
+            .query_row("SELECT body FROM config WHERE id=1", [], |r| r.get(0))?;
+        assert!(!stored.contains(value));
+        assert_eq!(
+            db.key
+                .open("TOKEN", db.config.variables[0].value.as_deref().unwrap())?,
+            value
+        );
         drop(db);
         fs::remove_dir_all(dir)?;
         Ok(())
