@@ -505,7 +505,7 @@ function deps() {
   return (
     heading +
     `<div class="grid runtimes"><div class="panel row">${fileLabel('x.js')}Node.js ${html(packages.node)} <small>npm</small></div><div class="panel row">${fileLabel('x.py')}${html(packages.python)} <small>pip</small></div></div>
-    ${libraries.length ? panel('启动安装', `<div class="row libraries">${libraries.join('')}</div>`, btn('libraries', '管理')) : ''}
+    ${libraries.length ? panel('启动安装', `<div class="row libraries">${libraries.join('')}</div>`) : ''}
     <section class="panel">${toolbar(`<select aria-label="运行环境"  id="filter">${options({ '': '全部语言', node: 'Node.js', python: 'Python' }, filter)}</select>`) + table(['依赖', '环境', '版本', '操作'], rows, '暂无依赖') + pages(list.length)}</section>`
   )
 }
