@@ -535,6 +535,7 @@ function filePage() {
 }
 const joinPath = (dir, name) => (dir ? `${dir}/${name}` : name)
 const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf('/')))
+const editingPath = (path) => editor && (editor.path === path || editor.path.startsWith(path + '/'))
 const editorEmpty = () => empty('选择文件开始编辑', add('新建文件'))
 
 function directoryBrowser(host, { initial = '', pick, grants } = {}) {
@@ -589,7 +590,7 @@ function directoryBrowser(host, { initial = '', pick, grants } = {}) {
             const action = folder ? 'dir' : editing ? 'open' : 'pickFile'
             let controls = ''
             if (editing)
-              controls = tool('rename', '重命名或移动', full, 'edit') + tool('delete', '删除', full)
+              controls = tool('rename', '重命名或移动', full, 'edit') + tool('delete', '删除', joinPath(dir, entry))
             else if (grants)
               controls = `<input type="checkbox" aria-label="授权目录 ${html(full)}" value="${html(full)}" ${grants.has(full) ? 'checked' : ''}>`
             return `<div class="node">${btn(action, name, full, 'link', folder ? 'folder' : 'file')}${controls}</div>`
@@ -1175,18 +1176,20 @@ function showLog(id) {
   }
 }
 async function remove(keys) {
-  if (!confirm(`确定删除选中的 ${keys.length} 项？`)) return
   if (page === 'files') {
-    const path = keys[0]
-    if (path === editor?.path && !discard()) return
-    await api('files', { op: 'delete', path })
-    if (editor?.path === path) {
+    const recursive = keys[0].endsWith('/')
+    const path = recursive ? keys[0].slice(0, -1) : keys[0]
+    if (!confirm(recursive ? `确定删除目录「${path}」及其中的所有文件和子目录？` : `确定删除文件「${path}」？`)) return
+    if (editingPath(path) && !discard()) return
+    await api('files', { op: 'delete', path, recursive })
+    if (editingPath(path)) {
       editor = null
       dirty = false
       $('#codePane').innerHTML = editorEmpty()
     }
-    return fileBrowser.load()
+    return fileBrowser?.load()
   }
+  if (!confirm(`确定删除选中的 ${keys.length} 项？`)) return
   const next = structuredClone(cfg)
   const keep = (v) => !keys.includes(keyOf(v))
   next[page] = next[page].filter(keep)
@@ -1325,7 +1328,7 @@ async function action(act, id) {
     case 'rename':
       modal('重命名或移动', field('目标路径', 'path', id, 'required'), async (v) => {
         await api('files', { op: 'rename', path: id, to: v.path })
-        if (editor && (editor.path === id || editor.path.startsWith(id + '/'))) {
+        if (editingPath(id)) {
           editor.path = v.path + editor.path.slice(id.length)
           if (editor.text === null) showFile()
           else {

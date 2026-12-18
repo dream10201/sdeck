@@ -415,6 +415,8 @@ pub enum Edit {
     },
     Delete {
         path: String,
+        #[serde(default)]
+        recursive: bool,
     },
 }
 
@@ -448,6 +450,26 @@ fn atomic_save(path: &Path, text: &str, expected: Option<String>) -> Result<()> 
     Ok(())
 }
 
+fn delete(root: &Path, tasks: &[Task], path: &str, recursive: bool) -> Result<()> {
+    let target = resolve(root, path)?;
+    for task in tasks {
+        ensure!(
+            !std::iter::once(&task.path)
+                .chain(&task.read_dirs)
+                .any(|s| Path::new(s).starts_with(path)),
+            "任务「{}」正在使用此路径",
+            task.name
+        );
+    }
+    let (_parent, target) = pinned(&target, false)?;
+    if recursive {
+        fs::remove_dir_all(target)?;
+    } else {
+        fs::remove_file(target)?;
+    }
+    Ok(())
+}
+
 pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
     let result = app
         .query(move |db| {
@@ -465,24 +487,8 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     let (_parent, target) = pinned(&resolve(root, &path)?, false)?;
                     fs::create_dir(target)?;
                 }
-                Edit::Delete { path } => {
-                    let target = resolve(root, &path)?;
-                    for t in &db.config.tasks {
-                        ensure!(
-                            t.path != path && !t.read_dirs.contains(&path),
-                            "任务「{}」正在使用此路径",
-                            t.name
-                        );
-                    }
-                    let (_parent, target) = pinned(&target, false)?;
-                    if target.symlink_metadata()?.is_dir() {
-                        fs::remove_dir(target).map_err(|e| match e.kind() {
-                            io::ErrorKind::DirectoryNotEmpty => anyhow::anyhow!("目录非空"),
-                            _ => e.into(),
-                        })?
-                    } else {
-                        fs::remove_file(target)?
-                    }
+                Edit::Delete { path, recursive } => {
+                    delete(root, &db.config.tasks, &path, recursive)?
                 }
                 Edit::Rename { path, to } => {
                     let old = resolve(root, &path)?;
@@ -494,7 +500,7 @@ pub async fn edit(State(app): State<App>, Json(op): Json<Edit>) -> Api {
                     let mut cfg = db.config.clone();
                     for task in &mut cfg.tasks {
                         for s in std::iter::once(&mut task.path).chain(&mut task.read_dirs) {
-                            if s == &path || s.starts_with(&format!("{path}/")) {
+                            if Path::new(s).starts_with(&path) {
                                 s.replace_range(..path.len(), &to);
                             }
                         }
@@ -722,6 +728,34 @@ mod tests {
         for invalid in ["linked", "../", "sub/../", "a.js", "/tmp"] {
             assert!(browse(invalid, 0, "", false).is_err());
         }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recursive_delete_respects_task_paths_and_symlinks() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        fs::create_dir_all(root.join("app/lib"))?;
+        fs::write(root.join("app/lib/main.py"), "")?;
+        fs::create_dir(root.join("app-old"))?;
+        fs::write(root.join("app-old/keep"), "ok")?;
+        symlink("../app-old", root.join("app/link"))?;
+        let mut tasks: [Task; 1] = serde_json::from_value(json!([{
+            "id":"t","name":"job","path":"app/lib/main.py","cron":"","enabled":true,
+            "parallel":false,"pinned":false,"note":"","timeout":0,"retries":0,"interval":0,
+            "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0
+        }]))?;
+        assert!(delete(&root, &tasks, "app", true).is_err());
+        tasks[0].path = "app-old/keep".into();
+        tasks[0].read_dirs.push("app/lib".into());
+        assert!(delete(&root, &tasks, "app", true).is_err());
+        tasks[0].read_dirs.clear();
+        assert!(delete(&root, &tasks, "app", false).is_err());
+        assert!(root.join("app/lib/main.py").is_file());
+        delete(&root, &tasks, "app", true)?;
+        assert!(!root.join("app").exists());
+        assert_eq!(fs::read_to_string(root.join("app-old/keep"))?, "ok");
         fs::remove_dir_all(root)?;
         Ok(())
     }
