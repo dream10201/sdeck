@@ -486,12 +486,18 @@ function deps() {
     }
     return `<code class="badge ${status}">${html(name)} · ${label}</code>`
   })
-  if (cfg.install_script.trim())
-    libraries.push(
-      cfg.install_script_confirmed
-        ? '<span class="badge">Bash 安装脚本</span>'
-        : '<span class="badge failure">安装脚本 · 待确认</span>',
-    )
+  if (state.install_script_status) {
+    const [status, label] = {
+      unconfirmed: ['failure', '待确认'],
+      idle: ['', '未执行'],
+      queued: ['running', '排队中'],
+      waiting: ['running', '等待系统库'],
+      running: ['running', '执行中'],
+      success: ['success', '执行成功'],
+      failure: ['failure', '执行失败'],
+    }[state.install_script_status]
+    libraries.push(`<span class="badge ${status}">Bash 安装脚本 · ${label}</span>`)
+  }
   const list = packages.items.filter((v) => matches(v.name) && (!filter || v.runtime === filter))
   const rows = slice(list).map((v) => {
     const key = packages.items.indexOf(v)

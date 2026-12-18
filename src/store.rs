@@ -598,7 +598,8 @@ pub async fn state(
         }
         let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"installs":db.installs,"install_proxy":proxy,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+        Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"installs":db.installs,"install_script_status":db.installs.script_status(&config),
+            "install_proxy":proxy,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
     }).await?;
     *cache = Some(Snapshot {

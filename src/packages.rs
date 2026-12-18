@@ -304,6 +304,8 @@ fn specs(req: &Change) -> Result<Vec<String>> {
         .collect()
 }
 
+const SCRIPT_STAGE: &str = "执行安装脚本";
+
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 enum Install {
@@ -354,6 +356,36 @@ pub struct Installs {
 }
 
 impl Installs {
+    pub fn script_status(&self, config: &crate::store::Config) -> Option<&'static str> {
+        if config.install_script.trim().is_empty() {
+            return None;
+        }
+        if !config.install_script_confirmed {
+            return Some("unconfirmed");
+        }
+        let current = |job: &Install| {
+            matches!(job, Install::System { packages, script: Some(script) }
+                if packages == &config.system_packages && script == &config.install_script)
+        };
+        if let Some(index) = self.queue.iter().position(current) {
+            return Some(match index {
+                0 if self.stage == SCRIPT_STAGE => "running",
+                0 => "waiting",
+                _ => "queued",
+            });
+        }
+        Some(match &self.system {
+            Some(result) if current(&result.job) && result.stage == SCRIPT_STAGE => {
+                if result.error.is_some() {
+                    "failure"
+                } else {
+                    "success"
+                }
+            }
+            _ => "idle",
+        })
+    }
+
     fn push(&mut self, job: Install) -> Result<bool> {
         ensure!(self.queue.len() < 16, "依赖操作队列已满");
         ensure!(!self.queue.contains(&job), "相同操作已在队列中");
@@ -388,7 +420,7 @@ async fn execute(app: &App, job: &Install) -> Result<()> {
             tokio::time::timeout(Duration::from_secs(600), async {
                 install_apt(app, packages, proxy.as_ref()).await?;
                 if let Some(script) = script {
-                    stage(app, "执行安装脚本");
+                    stage(app, SCRIPT_STAGE);
                     install_script(&app.data, script, proxy.as_ref()).await?;
                 }
                 Ok(())
@@ -613,6 +645,41 @@ mod tests {
         ] {
             assert!(proxy_url(invalid).is_err(), "{invalid:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn script_status_tracks_only_the_current_install() -> Result<()> {
+        let mut installs = Installs::default();
+        let mut config = crate::store::Config::default();
+        assert_eq!(installs.script_status(&config), None);
+        config.install_script = "true".into();
+        assert_eq!(installs.script_status(&config), Some("unconfirmed"));
+        config.install_script_confirmed = true;
+        installs.push(Install::system(&config))?;
+        assert_eq!(installs.script_status(&config), Some("waiting"));
+        installs.stage = SCRIPT_STAGE;
+        assert_eq!(installs.script_status(&config), Some("running"));
+        config.install_script = "false".into();
+        assert_eq!(installs.script_status(&config), Some("idle"));
+        installs.push(Install::system(&config))?;
+        assert_eq!(installs.script_status(&config), Some("queued"));
+        installs.queue.clear();
+        for (stage, error, expected) in [
+            ("安装系统库", Some("apt"), "idle"),
+            (SCRIPT_STAGE, Some("bash"), "failure"),
+            (SCRIPT_STAGE, None, "success"),
+        ] {
+            installs.system = Some(Completed {
+                job: Install::system(&config),
+                stage,
+                error: error.map(String::from),
+                time: 0,
+            });
+            assert_eq!(installs.script_status(&config), Some(expected));
+        }
+        config.system_packages.push("chromium".into());
+        assert_eq!(installs.script_status(&config), Some("idle"));
         Ok(())
     }
 
