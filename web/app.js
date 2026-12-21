@@ -61,8 +61,8 @@ const statuses = {
 }
 const btn = (act, label, id = '', cls = '', glyph = '') =>
   `<button type="button" class="${cls}" data-act="${act}" data-id="${html(id)}">${icon(glyph)}${html(label)}</button>`
-const tool = (act, label, id = '', glyph = act) =>
-  `<button type="button" class="tool ${act === 'delete' ? 'danger' : ''}" title="${html(label)}" aria-label="${html(label)}" data-act="${act}" data-id="${html(id)}">${icon(glyph)}</button>`
+const tool = (act, label, id = '', glyph = act, disabled = false) =>
+  `<button type="button" class="tool ${act === 'delete' ? 'danger' : ''}" title="${html(label)}" aria-label="${html(label)}" data-act="${act}" data-id="${html(id)}"${disabled ? ' disabled' : ''}>${icon(glyph)}</button>`
 const add = (label) => btn('new', label, '', 'primary', 'plus')
 const title = (text, sub, actions = '') =>
   `<div class="title"><div><h1>${html(text)}</h1><p>${html(sub)}</p></div><div class="row">${actions}</div></div>`
@@ -305,14 +305,15 @@ function tasks() {
     : ''
   const data = slice(list).map((t) => {
     const last = state.last[t.id],
-      busy = state.running.find((r) => r.task === t.id)
+      busy = state.running.find((r) => r.task === t.id),
+      latestLog = tool('output', last ? '最新日志' : '最新日志（暂无执行记录）', last?.id, 'file', !last)
     return [
       `<input class="pick" type="checkbox" aria-label="选择 ${html(t.name)}" data-key="${t.id}" ${selection.has(t.id) ? 'checked' : ''}>`,
       `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${html(t.path || '自定义命令')}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
       `<code>${html(cronText(t))}</code><small>${date(state.next[t.id])}</small>`,
       `${badge(busy ? 'running' : last?.status)}<small>${date(last?.started)}</small>`,
       `<button role="switch" aria-label="启用 ${html(t.name)}" aria-checked="${t.enabled}" data-act="toggle" data-id="${t.id}"></button>`,
-      `<div class="row">${busy ? tool('stop', '停止', busy.id) : tool('run', '立即执行', t.id)}${tool('logs', '执行历史', t.id, 'history')}${tool('task', '编辑', t.id, 'edit')}${tool('clone', '复制任务', t.id, 'copy')}${tool('delete', '删除', t.id)}</div>`,
+      `<div class="row">${busy ? tool('stop', '停止', busy.id) : tool('run', '立即执行', t.id)}${latestLog}${tool('logs', '执行历史', t.id, 'history')}${tool('task', '编辑', t.id, 'edit')}${tool('delete', '删除', t.id)}</div>`,
     ]
   })
   return (
@@ -861,12 +862,11 @@ function bindVariables() {
   $('#clearVars').onclick = () => update(false)
   update()
 }
-function taskModal(key, copy = false, path = '') {
-  const original = cfg.tasks.find((t) => t.id === key)
-  const t = original || {
+function taskModal(key, path = '') {
+  const t = cfg.tasks.find((t) => t.id === key) || {
     id: uid(),
     name: '',
-    path: path || '',
+    path,
     command: '',
     enabled: true,
     vars: [],
@@ -889,9 +889,9 @@ function taskModal(key, copy = false, path = '') {
     '0 0 1 * *': '每月 1 日',
   }
   modal(
-    key && !copy ? '编辑脚本任务' : '新建脚本任务',
+    key ? '编辑脚本任务' : '新建脚本任务',
     `
-    ${field('任务名称', 'name', t.name + (copy ? ' 副本' : ''), 'required maxlength="128" autofocus')}
+    ${field('任务名称', 'name', t.name, 'required maxlength="128" autofocus')}
     ${pathField('任务文件 · 留空仅运行命令', 'path', t.path)}
     <small id="directoryHint" aria-live="polite"></small>
     <div class="command"><div class="row"><label for="command">运行命令</label><span class="spacer"></span><button id="resetCommand" class="link" type="button">恢复自动命令</button></div>
@@ -902,12 +902,12 @@ function taskModal(key, copy = false, path = '') {
     <div class="pair" id="plan">${field('Cron · 5 或 6 段', 'cron', mode === 'cron' ? t.cron : '0 9 * * *') + select('快捷填入', 'preset', presets, '')}</div>
     ${field('备注', 'note', t.note)}
     <div class="row">${check('启用', 'enabled', t.enabled) + check('置顶', 'pinned', t.pinned) + check('允许并行', 'parallel', t.parallel)}</div>
-    <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(copy ? [] : t.vars)}</div></details>
+    <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(t.vars)}</div></details>
     <details><summary>任务参数与目录权限</summary><div class="stack">
     <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作子目录 · 选填', 'cwd', t.cwd, 'placeholder="留空自动选择"')}
     <small>填写后从任务独立工作区下的指定子目录运行，脚本权限不变。额外只读目录包含其所有子目录。</small>
-    <div id="readDirs">${readDirs(copy ? [] : t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
+    <div id="readDirs">${readDirs(t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
     </div></details>
     <details><summary>前置与后置命令</summary><div class="stack command">
     <label>前置命令<textarea name="before" rows="3" spellcheck="false" autocapitalize="off" placeholder="mkdir -p output">${html(t.before)}</textarea></label>
@@ -920,7 +920,6 @@ function taskModal(key, copy = false, path = '') {
     async (v, fd) => {
       const task = {
         ...t,
-        id: copy ? uid() : t.id,
         command: v.command === defaultCommand(v.path) ? '' : v.command,
         before: v.before,
         after: v.after,
@@ -932,7 +931,7 @@ function taskModal(key, copy = false, path = '') {
       for (const k of ['path', 'name', 'note', 'cwd']) task[k] = v[k].trim()
       for (const k of ['retries', 'timeout', 'interval', 'keep', 'jitter']) task[k] = Number(v[k])
       for (const k of ['enabled', 'parallel', 'pinned']) task[k] = fd.has(k)
-      await setItem('tasks', copy ? '' : key, task)
+      await setItem('tasks', key, task)
     },
   )
   const f = form.elements
@@ -1299,11 +1298,10 @@ async function action(act, id) {
       return persist(next)
     }
     case 'task':
-    case 'clone':
-      return taskModal(id, act === 'clone')
+      return taskModal(id)
     case 'schedule':
       if (dirty) await saveFile()
-      return taskModal('', false, id)
+      return taskModal('', id)
     case 'logs':
       return navigate('history', id)
     case 'run':

@@ -446,6 +446,12 @@ header button,
   position: relative;
   border-radius: 7px;
 }
+.tool:disabled {
+  cursor: not-allowed;
+  background: none;
+  color: var(--muted);
+  opacity: 0.4;
+}
 .tool .icon {
   width: 16px;
   height: 16px;
