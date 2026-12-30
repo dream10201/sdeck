@@ -191,6 +191,12 @@ async fn install_script(data: &Path, script: &str, proxy: Option<&Url>) -> Resul
 async fn run_install(mut cmd: Command, label: &str, proxy: Option<&Url>) -> Result<()> {
     let (send, mut read) = pipe::pipe()?;
     let fd = send.into_blocking_fd()?;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::umask(0o022);
+            Ok(())
+        });
+    }
     let mut child = cmd
         .envs(proxy_env(proxy))
         .stdin(Stdio::null())

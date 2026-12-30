@@ -2,6 +2,7 @@ mod auth;
 mod files;
 mod jobs;
 mod packages;
+mod runner;
 mod store;
 
 use anyhow::{Context, Result};
@@ -19,6 +20,7 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     env, fs,
+    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -210,8 +212,20 @@ fn router(app: App) -> Router {
         .with_state(app)
 }
 
+fn main() -> Result<std::process::ExitCode> {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--task") {
+        return runner::supervise();
+    }
+    anyhow::ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "面板需要以 root 启动以切换任务用户"
+    );
+    serve()?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn serve() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
@@ -225,12 +239,20 @@ async fn main() -> Result<()> {
     fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
     let logs = PathBuf::from(env::var_os("SDECK_LOG_DIR").unwrap_or_else(|| "/dev/shm".into()));
-    let lock = fs::File::create(data.join(".lock"))?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(data.join(".lock"))?;
     lock.try_lock().context("已有实例正在使用该目录")?;
+    files::protect_panel(&data)?;
+    let db = store::Store::open(&data, &logs)?;
+    files::prepare_tasks(&data, &db.root)?;
     let app = Arc::new(Panel {
         auth,
         http,
-        db: Mutex::new(store::Store::open(&data, &logs)?),
+        db: Mutex::new(db),
         data,
         jobs: Mutex::default(),
         schedule: Notify::new(),

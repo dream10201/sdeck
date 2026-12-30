@@ -318,9 +318,6 @@ function tasks() {
   })
   return (
     title('调度管理', `共 ${cfg.tasks.length} 个脚本任务 · UTC${state.zone}`, add('新建脚本任务')) +
-    (state.landlock
-      ? ''
-      : '<p class="danger" role="alert">无法使用 Landlock ABI 3，已阻止任务运行。请检查宿主机内核与容器安全策略。</p>') +
     `<section class="panel">${toolbar(statusFilter({ enabled: '已启用', disabled: '已停用', running: '运行中' }) + batch, '搜索任务、脚本或备注…')}
     ${table(['<input type="checkbox" id="pickAll" aria-label="选择本页">', '任务 / 脚本', '计划 / 下次执行', '最近执行', '启用', '操作'], data, '暂无任务，点击「新建脚本任务」开始') + pages(list.length)}</section>`
   )
@@ -517,10 +514,9 @@ function deps() {
   )
 }
 function settings() {
-  const commands = cfg.system_commands.map((item) => `<code class="badge">${html(item)}</code>`).join('')
   return (
-    title('系统设置', '管理任务权限、会话、数据保留与备份。') +
-    panel('系统命令权限', `<div class="row libraries">${commands || '<small>仅保留任务和运行环境的基础权限</small>'}</div>`, btn('systemCommands', '编辑')) +
+    title('系统设置', '查看运行用户，管理会话、数据保留与备份。') +
+    panel('任务运行用户', `<div class="body"><div class="row"><code>UID ${state.task_uid}</code><span>所有普通任务和前后置命令共用此用户</span></div><small>任务可以使用普通用户有权访问的系统软件、脚本目录和工作区。任务之间可以互相读写文件，请只运行可信脚本。</small></div>`) +
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
@@ -547,8 +543,8 @@ const parentPath = (path) => path.slice(0, Math.max(0, path.lastIndexOf('/')))
 const editingPath = (path) => editor && (editor.path === path || editor.path.startsWith(path + '/'))
 const editorEmpty = () => empty('选择文件开始编辑', add('新建文件'))
 
-function directoryBrowser(host, { initial = '', pick, grants } = {}) {
-  const editing = !pick && !grants
+function directoryBrowser(host, { initial = '', pick } = {}) {
+  const editing = !pick
   host.innerHTML = `<div class="dirTop"><div class="row"><div class="crumbs" aria-label="目录路径"></div>${tool('reloadDir', '刷新目录', '', 'reload')}</div>
     <label class="search">${icon('search')}<input aria-label="搜索当前目录" type="search" placeholder="搜索当前目录…"></label></div>
     <div class="entries" aria-live="polite"></div><div class="pager"></div>`
@@ -582,7 +578,7 @@ function directoryBrowser(host, { initial = '', pick, grants } = {}) {
         : '')
     crumbs.lastElementChild.setAttribute('aria-current', 'location')
     crumbs.scrollLeft = crumbs.scrollWidth
-    const params = new URLSearchParams({ path: dir, q: search.value, page: index, dirs: !!grants })
+    const params = new URLSearchParams({ path: dir, q: search.value, page: index })
     list.setAttribute('aria-busy', 'true')
     list.innerHTML = '<p>加载中…</p>'
     pager.replaceChildren()
@@ -600,11 +596,9 @@ function directoryBrowser(host, { initial = '', pick, grants } = {}) {
             let controls = ''
             if (editing)
               controls = tool('rename', '重命名或移动', full, 'edit') + tool('delete', '删除', joinPath(dir, entry))
-            else if (grants)
-              controls = `<input type="checkbox" aria-label="授权目录 ${html(full)}" value="${html(full)}" ${grants.has(full) ? 'checked' : ''}>`
             return `<div class="node">${btn(action, name, full, 'link', folder ? 'folder' : 'file')}${controls}</div>`
           })
-          .join('') || `<p>${search.value ? '没有匹配项' : grants ? '没有子目录' : '目录为空'}</p>`
+          .join('') || `<p>${search.value ? '没有匹配项' : '目录为空'}</p>`
       list.scrollTop = 0
       if (editing) markSelected()
       pager.innerHTML = `${index ? btn('dirPrev', '上一页') : ''}<small>${index + 1} / ${data.pages} · ${data.total} 项</small>${index + 1 < data.pages ? btn('dirNext', '下一页') : ''}`
@@ -630,13 +624,6 @@ function directoryBrowser(host, { initial = '', pick, grants } = {}) {
     else return
     e.stopPropagation()
   }
-  if (grants)
-    list.onchange = (e) => {
-      const box = e.target
-      if (box.checked) grants.add(box.value)
-      else grants.delete(box.value)
-      $('#grantCount').textContent = grants.size
-    }
   load()
   return {
     get path() {
@@ -658,21 +645,14 @@ function markSelected() {
 function pathField(label, key, value = '') {
   return `<div class="pathField">${field(label, key, value, 'placeholder="相对路径，可留空" autocomplete="off"')}${btn('browse', '浏览', key, '', 'folder')}</div>`
 }
-function readDirs(dirs) {
-  return many('已授权的只读目录', 'read_dirs', dirs, dirs)
-}
 function browse(key) {
-  const dirs = key === 'read_dirs'
   const input = form.elements[key]
-  const grants = dirs ? new Set(new FormData(form).getAll('read_dirs')) : null
   const picker = $('#pathPicker')
-  picker.innerHTML = `<div class="panelTitle"><h2 id="pickerTitle">${dirs ? '选择只读目录' : '选择任务文件'}</h2><button type="button" class="tool" aria-label="关闭">${icon('close')}</button></div>
-    <div class="directory"></div>
-    ${dirs ? `<footer><small>已选 <span id="grantCount">${grants.size}</span> 个目录</small><button type="button" class="primary">确定</button></footer>` : ''}`
+  picker.innerHTML = `<div class="panelTitle"><h2 id="pickerTitle">选择任务文件</h2><button type="button" class="tool" aria-label="关闭">${icon('close')}</button></div>
+    <div class="directory"></div>`
   picker.showModal()
   const browser = directoryBrowser($('.directory', picker), {
-    initial: dirs ? '' : parentPath(input.value),
-    grants,
+    initial: parentPath(input.value),
     pick(path) {
       input.value = path
       input.dispatchEvent(new Event('input'))
@@ -680,11 +660,6 @@ function browse(key) {
     },
   })
   $('button', picker).onclick = () => picker.close()
-  if (dirs)
-    $('footer button', picker).onclick = () => {
-      $('#readDirs').innerHTML = readDirs([...grants])
-      picker.close()
-    }
   picker.onclose = () => {
     browser.close()
     picker.replaceChildren()
@@ -872,7 +847,6 @@ function taskModal(key, path = '') {
     command: '',
     enabled: true,
     vars: [],
-    read_dirs: [],
     args: [],
     cron: '0 9 * * *',
     interval: 30,
@@ -905,11 +879,10 @@ function taskModal(key, path = '') {
     ${field('备注', 'note', t.note)}
     <div class="row">${check('启用', 'enabled', t.enabled) + check('置顶', 'pinned', t.pinned) + check('允许并行', 'parallel', t.parallel)}</div>
     <details><summary>环境变量 · 已选 <span id="varCount">0</span></summary><div class="stack">${variablePicker(t.vars)}</div></details>
-    <details><summary>任务参数与目录权限</summary><div class="stack">
+    <details><summary>任务参数与工作目录</summary><div class="stack">
     <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作子目录 · 选填', 'cwd', t.cwd, 'placeholder="留空自动选择"')}
-    <small>填写后从任务独立工作区下的指定子目录运行，脚本权限不变。额外只读目录包含其所有子目录。</small>
-    <div id="readDirs">${readDirs(t.read_dirs)}</div>${btn('browse', '选择只读目录', 'read_dirs', '', 'folder')}
+    <small>填写后从任务工作区下的指定子目录运行。所有任务共用同一系统用户，可以互相访问脚本和工作区。</small>
     </div></details>
     <details><summary>前置与后置命令</summary><div class="stack command">
     <label>前置命令<textarea name="before" rows="3" spellcheck="false" autocapitalize="off" placeholder="mkdir -p output">${html(t.before)}</textarea></label>
@@ -928,7 +901,6 @@ function taskModal(key, path = '') {
         cron: v.mode === 'manual' ? '' : v.mode === 'startup' ? '@startup' : v.cron.trim(),
         args: v.args ? v.args.split(/\r?\n/) : [],
         vars: fd.getAll('vars'),
-        read_dirs: fd.getAll('read_dirs'),
       }
       for (const k of ['path', 'name', 'note', 'cwd']) task[k] = v[k].trim()
       for (const k of ['retries', 'timeout', 'interval', 'keep', 'jitter']) task[k] = Number(v[k])
@@ -948,10 +920,10 @@ function taskModal(key, path = '') {
     const path = f.path.value.trim()
     const dir = parentPath(path)
     $('#directoryHint').textContent = dir
-      ? `默认从「${dir}/」运行，可读写和执行该目录及子目录中的文件，包括其他脚本。`
+      ? `默认从「${dir}/」运行。`
       : path
-        ? '根目录下的脚本默认只能读取自身，工作目录为任务独立工作区。'
-        : '纯命令默认从任务独立工作区运行。'
+        ? '根目录下的脚本默认从任务工作区运行。'
+        : '纯命令默认从任务工作区运行。'
   }
   f.path.oninput = () => updateCommand()
   $('#resetCommand').onclick = () => updateCommand(true)
@@ -1095,23 +1067,6 @@ function configure() {
     },
   )
 }
-function systemCommands() {
-  modal(
-    '系统命令权限',
-    `<small>所有脚本、自定义命令和前后置命令共用此清单。保存后对新启动的任务生效。</small>
-    <div class="command">
-      <div class="row"><label for="systemCommands">允许的目录或命令 · 每行一项</label><span class="spacer"></span><button id="resetCommands" class="link" type="button">恢复默认</button></div>
-      <textarea id="systemCommands" name="system_commands" rows="6" spellcheck="false" autocapitalize="off" placeholder="ffmpeg&#10;/usr/bin/Xvfb">${html(cfg.system_commands.join('\n'))}</textarea>
-    </div>
-    <small>支持 /usr/local/bin、/usr/bin 和 /bin。授权目录会允许读取和执行其中的所有程序，包括以后安装的程序。只允许个别命令时，请移除目录，填写命令名或完整路径，区分大小写。</small>
-    <small>清空后仍保留任务文件、Bash、Python 3、Node.js、Java 和依赖目录的基础权限。此处不安装软件，也不授予其他目录的读写权限。</small>`,
-    (v) => {
-      const system_commands = [...new Set(v.system_commands.split('\n').map((s) => s.trim()).filter(Boolean))]
-      return persist({ ...cfg, system_commands }, formRevision)
-    },
-  )
-  $('#resetCommands').onclick = () => (form.elements.system_commands.value = '/usr/bin\n/usr/local/bin')
-}
 function proxySettings() {
   const current = state.install_proxy
   modal(
@@ -1143,7 +1098,7 @@ function startupInstall() {
     `<label>系统库 · Debian 包名，每行一个<textarea name="libraries" rows="4" spellcheck="false" placeholder="libgl1&#10;libglib2.0-0t64">${html(cfg.system_packages.join('\n'))}</textarea></label>
     <small>APT 只补装缺失的包，需要 root 和可写的根文件系统。移出清单不会卸载软件包。</small>
     <label>安装脚本 · Bash<textarea name="install_script" rows="6" spellcheck="false" autocapitalize="off" maxlength="16384" placeholder="playwright install chromium">${html(cfg.install_script)}</textarea></label>
-    <small class="danger">安装脚本及其调用的程序以 SDeck 运行用户 ${html(user)} 的权限执行，不受任务沙箱限制，可读写面板数据库和密钥。仅使用可信脚本和依赖。</small>
+    <small class="danger">安装脚本及其调用的程序以 SDeck 运行用户 ${html(user)} 的权限执行，可读写面板数据库和密钥。仅使用可信脚本和依赖。</small>
     <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}加入后台队列，每次启动时再次执行。先补装系统库，再运行脚本，总限时 10 分钟。两项均可留空。</small>`,
     async (v) => {
       const button = $('[type=submit]', form)
@@ -1373,8 +1328,6 @@ async function action(act, id) {
     case 'prefs':
       configure()
       break
-    case 'systemCommands':
-      return systemCommands()
     case 'reinstall':
     case 'uninstall': {
       const { runtime, name, version } = packages.items[id]

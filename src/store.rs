@@ -46,8 +46,8 @@ pub struct Task {
     pub before: String,
     pub after: String,
     pub cwd: String,
-    #[serde(default)]
-    pub read_dirs: Vec<String>,
+    #[serde(default, rename = "read_dirs", skip_serializing)]
+    _read_dirs: serde::de::IgnoredAny,
     pub keep: u32,
 }
 
@@ -118,8 +118,8 @@ pub struct Config {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub system_packages: Vec<String>,
-    #[serde(default = "jobs::sandbox::default_commands")]
-    pub system_commands: Vec<String>,
+    #[serde(default, rename = "system_commands", skip_serializing)]
+    pub _system_commands: serde::de::IgnoredAny,
     #[serde(default)]
     pub install_script: String,
     #[serde(default)]
@@ -137,7 +137,7 @@ impl Default for Config {
             tasks: vec![],
             variables: vec![],
             system_packages: vec![],
-            system_commands: jobs::sandbox::default_commands(),
+            _system_commands: serde::de::IgnoredAny,
             install_script: String::new(),
             install_script_confirmed: false,
             install_proxy: None,
@@ -179,14 +179,6 @@ impl Config {
             "名称或 ID 重复、为空或过长"
         );
         packages::validate_system(&self.system_packages)?;
-        ensure!(
-            self.system_commands.len() <= 128
-                && unique(self.system_commands.iter().map(String::as_str)),
-            "系统命令最多 128 项，每项 1–128 字节，不能重复"
-        );
-        for entry in &self.system_commands {
-            ensure!(jobs::sandbox::valid_command(entry), "系统命令无效：{entry}");
-        }
         ensure!(
             self.install_script.len() <= 16384 && !self.install_script.contains('\0'),
             "安装脚本不能包含空字符或超过 16 KiB"
@@ -233,13 +225,6 @@ impl Config {
             );
             if !t.path.is_empty() {
                 files::validate(&t.path)?;
-            }
-            ensure!(
-                t.read_dirs.len() <= 128 && unique(t.read_dirs.iter().map(String::as_str)),
-                "只读目录重复或过多"
-            );
-            for dir in &t.read_dirs {
-                files::validate(dir)?;
             }
             if !t.cwd.is_empty() {
                 files::validate(&t.cwd)?;
@@ -394,7 +379,10 @@ impl Store {
             .optional()?;
         let (config, root) = match row {
             Some((body, dir)) => {
-                ensure!(identifier(&dir), "脚本目录异常");
+                ensure!(
+                    identifier(&dir) && (dir == "scripts" || dir.starts_with("scripts-")),
+                    "脚本目录异常"
+                );
                 (serde_json::from_str(&body)?, data.join(dir))
             }
             None => (Config::default(), data.join("scripts")),
@@ -610,7 +598,7 @@ pub async fn state(
         let mut running=db.sql.prepare_cached("SELECT id,task FROM logs.runs WHERE status='running'")?;
         let running=running.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"task":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(Bytes::from(serde_json::to_vec(&json!({"config":config,"installs":db.installs,"install_script_status":db.installs.script_status(&config),
-            "install_proxy":proxy,"install_uid":unsafe { libc::geteuid() },"landlock":jobs::sandbox::abi().ok(),"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
+            "install_proxy":proxy,"install_uid":unsafe { libc::geteuid() },"task_uid":crate::runner::UID,"event":event,"timezone":std::env::var("TZ").ok(),"revision":db.revision,"provider":provider,"callback":callback,"user":user.id,
             "trend":trend,"next":next,"last":last,"stats":stats,"running":running,"zone":now.format("%:z").to_string()}))?))
     }).await?;
     *cache = Some(Snapshot {
@@ -716,7 +704,7 @@ mod tests {
             "parallel":false,"pinned":false,"note":"","timeout":0,"retries":0,"interval":0,
             "jitter":0,"args":[],"before":"","after":"","cwd":"","keep":0}),
         )?;
-        assert!(task.vars.is_empty() && task.read_dirs.is_empty());
+        assert!(task.vars.is_empty());
         cfg.tasks.push(task);
         for name in ["ONE", "TWO"] {
             cfg.variables.push(Variable {
@@ -737,7 +725,7 @@ mod tests {
         cfg.tasks[0].vars.push("missing".into());
         assert!(cfg.validate().is_err());
         cfg.tasks[0].vars.clear();
-        cfg.tasks[0].read_dirs.push("../work".into());
+        cfg.tasks[0].cwd = "../work".into();
         assert!(cfg.validate().is_err());
         Ok(())
     }
@@ -929,48 +917,6 @@ mod tests {
     }
 
     #[test]
-    fn system_commands_distinguish_defaults_from_an_empty_list() -> Result<()> {
-        let mut old = serde_json::to_value(Config::default())?;
-        old.as_object_mut().unwrap().remove("system_commands");
-        let mut config: Config = serde_json::from_value(old)?;
-        assert_eq!(config.system_commands, ["/usr/bin", "/usr/local/bin"]);
-        config.system_commands.clear();
-        config.validate()?;
-        let empty: Config = serde_json::from_value(serde_json::to_value(&config)?)?;
-        assert!(empty.system_commands.is_empty());
-        config.system_commands = vec![
-            "Xvfb".into(),
-            "/usr/local/bin/tool-2.0".into(),
-            "/bin/sh".into(),
-        ];
-        config.validate()?;
-        for invalid in [
-            "",
-            "Xvfb",
-            "/",
-            "/tmp",
-            "/data/key",
-            "/usr/bin/..",
-            "/usr/bin/../bin/id",
-            "/usr/bin/",
-            "bin/id",
-            ".",
-            "..",
-            "cat -n",
-            "a;b",
-            "*",
-            "a\0b",
-        ] {
-            config.system_commands.push(invalid.into());
-            assert!(config.validate().is_err(), "{invalid:?}");
-            config.system_commands.pop();
-        }
-        config.system_commands = (0..129).map(|n| format!("command{n}")).collect();
-        assert!(config.validate().is_err());
-        Ok(())
-    }
-
-    #[test]
     fn install_script_is_optional_and_bounded() -> Result<()> {
         let mut old = serde_json::to_value(Config::default())?;
         old.as_object_mut().unwrap().remove("install_script");
@@ -991,7 +937,6 @@ mod tests {
         let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
         let mut config = db.config.clone();
         config.system_packages.push("libxml2".into());
-        config.system_commands = vec!["ffmpeg".into()];
         config.install_script = "playwright install chromium".into();
         let old = db.revision;
         db.update(config.clone(), old)?;
@@ -1003,7 +948,6 @@ mod tests {
         drop(db);
         let db = Store::open(&dir, &dir.join("tmpfs"))?;
         assert_eq!(db.config.system_packages, ["libxml2"]);
-        assert_eq!(db.config.system_commands, ["ffmpeg"]);
         assert_eq!(db.config.install_script, "playwright install chromium");
         let status: String = db
             .sql
