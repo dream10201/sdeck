@@ -20,7 +20,6 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     env, fs,
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -239,12 +238,7 @@ async fn serve() -> Result<()> {
     fs::create_dir_all(&data)?;
     let data = data.canonicalize()?;
     let logs = PathBuf::from(env::var_os("SDECK_LOG_DIR").unwrap_or_else(|| "/dev/shm".into()));
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(data.join(".lock"))?;
+    let lock = files::open_no_links(&data, libc::O_RDONLY | libc::O_DIRECTORY)?;
     lock.try_lock().context("已有实例正在使用该目录")?;
     files::protect_panel(&data)?;
     let db = store::Store::open(&data, &logs)?;

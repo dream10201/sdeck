@@ -142,7 +142,6 @@ pub fn protect_panel(data: &Path) -> Result<()> {
         "sdeck.db-shm",
         "sdeck.db-wal",
         "sdeck.db-journal",
-        ".lock",
     ] {
         let file = match open_no_links(&data.join(name), libc::O_RDONLY | libc::O_NONBLOCK) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

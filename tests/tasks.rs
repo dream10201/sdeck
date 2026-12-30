@@ -48,7 +48,7 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         test "$TMPDIR" = /tmp
         test "$1" = 'one two'
         test "$(cat trace)" = before
-        for f in ../../key ../../sdeck.db ../../sdeck.db-wal ../../sdeck.db-shm ../../.lock private; do
+        for f in ../../key ../../sdeck.db ../../sdeck.db-wal ../../sdeck.db-shm private; do
             test -f "$f"
             test ! -r "$f"
             test ! -w "$f"
@@ -181,6 +181,11 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         break;
     }
     assert!(!data.join("work").exists());
+    assert!(!data.join(".lock").exists());
+    assert!(matches!(
+        fs::File::open(data)?.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     for dir in [
         data.join("scripts"),
         project.join("output/sub"),
