@@ -35,6 +35,7 @@ const MAX_FILE: u64 = 1024 * 1024 * 1024;
 const MAX_TOTAL: u64 = 2 * MAX_FILE;
 const MAX_ARCHIVE: u64 = MAX_TOTAL + 16 * 1024 * 1024;
 pub const MAX_TEXT: usize = 4 * 1024 * 1024;
+pub const TASK_TMP: &str = "/tmp/sdeck";
 const CHUNK: usize = 64 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 65_534;
 const PAGE_SIZE: usize = 100;
@@ -162,19 +163,20 @@ pub fn protect_panel(data: &Path) -> Result<()> {
 pub fn prepare_tasks(data: &Path, root: &Path) -> Result<()> {
     let base = open_no_links(data, libc::O_RDONLY | libc::O_DIRECTORY)?;
     let meta = base.metadata()?;
-    let work = data.join("work");
+    let tmp = directory(Path::new(TASK_TMP), true)?.metadata()?;
+    ensure!(
+        tmp.uid() == UID && tmp.mode() & 0o077 == 0,
+        "{TASK_TMP} 必须由任务用户独占"
+    );
     let browsers = data.join("browsers");
-    fs::create_dir_all(&work)?;
     if !browsers.try_exists()? {
         fs::create_dir(&browsers)?;
         fs::set_permissions(&browsers, fs::Permissions::from_mode(0o755))?;
     }
-    for path in [root, &work] {
-        let info = path.symlink_metadata()?;
-        ensure!(info.is_dir(), "无效的任务目录 {}", path.display());
-        if info.uid() != UID {
-            migrate_tree(path, true)?;
-        }
+    let info = root.symlink_metadata()?;
+    ensure!(info.is_dir(), "无效的脚本目录 {}", root.display());
+    if info.uid() != UID {
+        migrate_tree(root, true)?;
     }
     if meta.gid() != UID || meta.uid() != 0 || meta.mode() & 0o7777 != 0o710 {
         for entry in fs::read_dir(data)? {

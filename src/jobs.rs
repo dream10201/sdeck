@@ -331,19 +331,16 @@ impl Execution {
             .transpose()?;
         let task = task_command(data, file.as_deref(), command)?;
         let mut cmd = crate::runner::command(&task);
-        let work = files::resolve(data, &format!("work/{}", self.task.id))?;
-        files::directory(&work, true)?;
-        let cwd = if self.task.cwd.is_empty() {
-            file.as_deref()
-                .and_then(FilePath::parent)
-                .filter(|dir| *dir != self.root)
-                .unwrap_or(&work)
-                .to_owned()
+        let home = FilePath::new(files::TASK_TMP).join(&self.task.id);
+        files::directory(&home, true)?;
+        let base = file.as_deref().and_then(FilePath::parent).unwrap_or(&home);
+        if self.task.cwd.is_empty() {
+            cmd.current_dir(base);
         } else {
-            let cwd = files::resolve(&work, &self.task.cwd)?;
+            let cwd = files::resolve(base, &self.task.cwd)?;
             files::directory(&cwd, true)?;
-            cwd
-        };
+            cmd.current_dir(cwd);
+        }
         let path = std::env::var_os("PATH").unwrap_or_default();
         let search = [
             data.join(crate::packages::venv()).join("bin"),
@@ -351,12 +348,11 @@ impl Execution {
         ]
         .into_iter()
         .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
-        cmd.current_dir(cwd)
-            .env("PATH", std::env::join_paths(search)?)
+        cmd.env("PATH", std::env::join_paths(search)?)
             .env("PLAYWRIGHT_BROWSERS_PATH", data.join("browsers"));
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
-        cmd.env("HOME", &work)
+        cmd.env("HOME", &home)
             .env("TMPDIR", "/tmp")
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))

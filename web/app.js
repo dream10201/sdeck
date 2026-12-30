@@ -517,7 +517,7 @@ function deps() {
 function settings() {
   return (
     title('系统设置', '查看运行用户，管理会话、数据保留与备份。') +
-    panel('任务运行用户', `<div class="body"><div class="row"><code>UID ${state.task_uid}</code><span>所有普通任务和前后置命令共用此用户</span></div><small>任务可以使用普通用户有权访问的系统软件、脚本目录和工作区。任务之间可以互相读写文件，请只运行可信脚本。</small></div>`) +
+    panel('任务运行用户', `<div class="body"><div class="row"><code>UID ${state.task_uid}</code><span>所有普通任务和前后置命令共用此用户</span></div><small>任务可以使用普通用户有权访问的系统软件，也可以互相读写脚本和临时目录。请只运行可信脚本。</small></div>`) +
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
@@ -884,7 +884,7 @@ function taskModal(key, path = '') {
     <details><summary>任务参数与工作目录</summary><div class="stack">
     <label>任务参数 · 每行一个<textarea name="args" rows="3">${html(t.args.join('\n'))}</textarea></label>
     ${field('工作子目录 · 选填', 'cwd', t.cwd, 'placeholder="留空自动选择"')}
-    <small>填写后从任务工作区下的指定子目录运行。所有任务共用同一系统用户，可以互相访问脚本和工作区。</small>
+    <small>子目录相对于任务文件所在目录，纯命令则相对于临时 HOME。目录不存在时自动创建。</small>
     </div></details>
     <details><summary>前置与后置命令</summary><div class="stack command">
     <label>前置命令<textarea name="before" rows="3" spellcheck="false" autocapitalize="off" placeholder="mkdir -p output">${html(t.before)}</textarea></label>
@@ -924,8 +924,8 @@ function taskModal(key, path = '') {
     $('#directoryHint').textContent = dir
       ? `默认从「${dir}/」运行。`
       : path
-        ? '根目录下的脚本默认从任务工作区运行。'
-        : '纯命令默认从任务工作区运行。'
+        ? '默认从脚本根目录运行。'
+        : `纯命令默认从临时目录 /tmp/sdeck/${t.id} 运行。`
   }
   f.path.oninput = () => updateCommand()
   $('#resetCommand').onclick = () => updateCommand(true)

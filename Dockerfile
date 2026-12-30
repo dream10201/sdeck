@@ -18,7 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && groupadd -g 10001 sdeck-task \
-    && useradd -u 10001 -g sdeck-task -d /data/work -M -s /usr/sbin/nologin sdeck-task \
+    && useradd -u 10001 -g sdeck-task -d /tmp/sdeck -M -s /usr/sbin/nologin sdeck-task \
     && install -d -m 700 /data
 COPY --from=builder /build/target/release/sdeck /usr/local/bin/
 COPY LICENSE NOTICE /usr/share/doc/sdeck/

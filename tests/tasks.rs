@@ -15,6 +15,7 @@ use std::{
 struct Panel {
     data: PathBuf,
     process: Child,
+    homes: Vec<PathBuf>,
 }
 
 impl Drop for Panel {
@@ -22,6 +23,9 @@ impl Drop for Panel {
         let _ = self.process.kill();
         let _ = self.process.wait();
         let _ = fs::remove_dir_all(&self.data);
+        for home in &self.homes {
+            let _ = fs::remove_dir_all(home);
+        }
     }
 }
 
@@ -51,7 +55,6 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         done
         test "$(cat "$PLAYWRIGHT_BROWSERS_PATH/file")" = shared
         test ! -w "$PLAYWRIGHT_BROWSERS_PATH/file"
-        test "$(cat "$HOME/old")" = old
         touch "$HOME/created"
         chmod 600 "$HOME/created"
         echo main >> trace
@@ -62,26 +65,42 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
     )?;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o600))?;
     symlink("../../key", project.join("private"))?;
-    fs::create_dir_all(data.join("work/main"))?;
-    fs::write(data.join("work/main/old"), "old")?;
+    fs::write(data.join("scripts/root.sh"), "echo main >> trace")?;
     fs::create_dir(data.join("browsers"))?;
     fs::write(data.join("browsers/file"), "shared")?;
     fs::write(data.join("key"), [0u8; 32])?;
     fs::set_permissions(data.join("key"), fs::Permissions::from_mode(0o644))?;
-    let task = json!({
-        "id":"main","name":"job","path":"demo/main.sh","cron":"@startup","enabled":true,
-        "parallel":false,"pinned":false,"note":"","timeout":5,"retries":0,"interval":0,
+    let id = |name: &str| format!("test-{}-{name}", std::process::id());
+    let home = |name: &str| Path::new("/tmp/sdeck").join(id(name));
+    let cases = [
+        ("main", "demo/main.sh", "", ""),
+        ("root", "root.sh", "", ""),
+        ("custom", "demo/main.sh", "output/sub", "echo main >> trace"),
+        (
+            "plain",
+            "",
+            "",
+            r#"test "$PWD" = "$HOME" && echo main >> trace"#,
+        ),
+        (
+            "timed",
+            "",
+            "nested/dir",
+            r#"setsid sleep 60 & echo $! > "$HOME/detached"; wait"#,
+        ),
+    ];
+    let tasks = cases.map(|(name, path, cwd, command)| json!({
+        "id":id(name),"name":name,"path":path,"command":command,"cron":"@startup","enabled":true,
+        "parallel":false,"pinned":false,"note":"","timeout":if name == "timed" { 1 } else { 5 },"retries":0,"interval":0,
         "jitter":0,"args":["one two"],"before":"test $UID = 10001 && echo before > trace",
-        "after":"test $UID = 10001 && echo after >> trace","cwd":"","keep":1,"read_dirs":[]
-    });
-    let mut timed = task.clone();
-    timed["id"] = json!("timed");
-    timed["path"] = json!("");
-    timed["cwd"] = json!("nested/dir");
-    timed["command"] = json!("setsid sleep 60 & echo $! > \"$HOME/detached\"; wait");
-    timed["timeout"] = json!(1);
+        "after":"test $UID = 10001 && echo after >> trace","cwd":cwd,"keep":1,"read_dirs":[]
+    }));
+    let homes: Vec<_> = cases.iter().map(|case| home(case.0)).collect();
+    for dir in &homes {
+        ensure!(!dir.try_exists()?, "测试目录已存在");
+    }
     let config = json!({
-        "tasks":[task,timed],"variables":[],"channels":[],"session_hours":168,"page_size":20,
+        "tasks":tasks,"variables":[],"channels":[],"session_hours":168,"page_size":20,
         "history_limit":10000,"message_limit":500,"system_commands":["/usr/bin"]
     });
     let db = Connection::open(data.join("sdeck.db"))?;
@@ -108,7 +127,11 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         .env("OAUTH_CLIENT_SECRET", "test")
         .env("OAUTH_ALLOWED_IDS", "1")
         .spawn()?;
-    let mut panel = Panel { data, process };
+    let mut panel = Panel {
+        data,
+        process,
+        homes,
+    };
     let data = &panel.data;
     let info = fs::metadata(data.join("sdeck.db"))?;
     let path = data.join(format!("logs/sdeck-{}-{}/runs.db", info.dev(), info.ino()));
@@ -129,19 +152,27 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
             [],
             |r| r.get(0),
         )?;
-        if count < 2 {
+        if count < cases.len() as i64 {
             continue;
         }
-        for (id, expected) in [("main", "success"), ("timed", "timeout")] {
-            let (status, bytes): (String, Vec<u8>) =
-                logs.query_row("SELECT status,output FROM runs WHERE task=?", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
+        for (name, ..) in cases {
+            let expected = if name == "timed" {
+                "timeout"
+            } else {
+                "success"
+            };
+            let (status, bytes): (String, Vec<u8>) = logs.query_row(
+                "SELECT status,output FROM runs WHERE task=?",
+                [id(name)],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
             let mut text = String::new();
             ZlibDecoder::new(&bytes[..]).read_to_string(&mut text)?;
-            assert_eq!(status, expected, "{text}");
-            let pid = fs::read_to_string(data.join("work").join(id).join("detached"))
-                .context("后台进程未启动")?;
+            assert_eq!(status, expected, "{name}: {text}");
+            assert_eq!(fs::metadata(home(name))?.uid(), 10001);
+        }
+        for name in ["main", "timed"] {
+            let pid = fs::read_to_string(home(name).join("detached")).context("后台进程未启动")?;
             while Path::new("/proc").join(pid.trim()).exists() {
                 ensure!(Instant::now() < deadline, "后台进程未回收");
                 sleep(Duration::from_millis(10));
@@ -149,14 +180,22 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         }
         break;
     }
-    assert_eq!(
-        fs::read_to_string(project.join("trace"))?,
-        "before\nmain\nafter\n"
-    );
-    assert_eq!(fs::metadata(data.join("work/main/created"))?.uid(), 10001);
+    assert!(!data.join("work").exists());
+    for dir in [
+        data.join("scripts"),
+        project.join("output/sub"),
+        project,
+        home("plain"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(dir.join("trace"))?,
+            "before\nmain\nafter\n"
+        );
+    }
+    assert_eq!(fs::metadata(home("main").join("created"))?.uid(), 10001);
     assert_eq!(fs::metadata(data.join("key"))?.uid(), 0);
     assert_eq!(
-        fs::read_to_string(data.join("work/timed/nested/dir/trace"))?,
+        fs::read_to_string(home("timed").join("nested/dir/trace"))?,
         "before\n"
     );
     Ok(())
