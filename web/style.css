@@ -729,6 +729,12 @@ td .name {
 .name > div {
   min-width: 0;
 }
+.name small .link {
+  display: inline;
+  min-height: 0;
+  font: inherit;
+  color: var(--blue);
+}
 .name .link,
 .upcoming {
   color: var(--ink);

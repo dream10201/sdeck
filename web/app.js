@@ -306,10 +306,11 @@ function tasks() {
   const data = slice(list).map((t) => {
     const last = state.last[t.id],
       busy = state.running.find((r) => r.task === t.id),
+      script = t.path ? btn('script', t.path, t.path, 'link') : '自定义命令',
       latestLog = tool('output', last ? '最新日志' : '最新日志（暂无执行记录）', last?.id, 'file', !last)
     return [
       `<input class="pick" type="checkbox" aria-label="选择 ${html(t.name)}" data-key="${t.id}" ${selection.has(t.id) ? 'checked' : ''}>`,
-      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${html(t.path || '自定义命令')}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
+      `<div class="row name">${fileLabel(t.path)}<div>${btn('task', t.name, t.id, 'link')}<small>${script}${t.note ? ' · ' + html(t.note) : ''}</small></div></div>`,
       `<code>${html(cronText(t))}</code><small>${date(state.next[t.id])}</small>`,
       `${badge(busy ? 'running' : last?.status)}<small>${date(last?.started)}</small>`,
       `<button role="switch" aria-label="启用 ${html(t.name)}" aria-checked="${t.enabled}" data-act="toggle" data-id="${t.id}"></button>`,
@@ -1274,11 +1275,13 @@ async function action(act, id) {
     }
     case 'task':
       return taskModal(id)
+    case 'script':
+      return navigate('files', { path: id })
     case 'schedule':
       if (dirty) await saveFile()
       return taskModal('', id)
     case 'logs':
-      return navigate('history', id)
+      return navigate('history', { task: id })
     case 'run':
       return showLog((await api('run/' + id, {})).id)
     case 'output':
@@ -1356,7 +1359,7 @@ async function action(act, id) {
       return render()
   }
 }
-async function render() {
+async function render(path = '') {
   if (!cfg) return
   const token = ++renderId
   $('#crumb').textContent = labels[page]
@@ -1391,7 +1394,8 @@ async function render() {
       break
     case 'files':
       main.innerHTML = filePage()
-      fileBrowser = directoryBrowser($('#tree'))
+      fileBrowser = directoryBrowser($('#tree'), { initial: parentPath(path) })
+      if (path) return openFile(path)
       if (editor) showFile()
       break
     case 'settings':
@@ -1457,7 +1461,7 @@ async function refresh(force = false) {
   if (force || updated || (page === 'packages' && installing) || ['home', 'history', 'messages', 'tasks'].includes(page))
     await render()
 }
-function navigate(target, task = '') {
+function navigate(target, { task = '', path = '' } = {}) {
   if (page === 'files' && !discard()) {
     history.replaceState(null, '', '#files')
     return
@@ -1475,7 +1479,7 @@ function navigate(target, task = '') {
   document.body.classList.remove('open')
   window.scrollTo(0, 0)
   main.innerHTML = '<p role="status">加载中…</p>'
-  return render()
+  return render(path)
 }
 function applyTheme(theme) {
   document.documentElement.dataset.theme = theme
