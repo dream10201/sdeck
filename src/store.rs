@@ -118,6 +118,8 @@ pub struct Config {
     pub channels: Vec<Channel>,
     #[serde(default)]
     pub system_packages: Vec<String>,
+    #[serde(default = "jobs::sandbox::default_commands")]
+    pub system_commands: Vec<String>,
     #[serde(default)]
     pub install_script: String,
     #[serde(default)]
@@ -135,6 +137,7 @@ impl Default for Config {
             tasks: vec![],
             variables: vec![],
             system_packages: vec![],
+            system_commands: jobs::sandbox::default_commands(),
             install_script: String::new(),
             install_script_confirmed: false,
             install_proxy: None,
@@ -176,6 +179,14 @@ impl Config {
             "名称或 ID 重复、为空或过长"
         );
         packages::validate_system(&self.system_packages)?;
+        ensure!(
+            self.system_commands.len() <= 128
+                && unique(self.system_commands.iter().map(String::as_str)),
+            "系统命令最多 128 项，每项 1–128 字节，不能重复"
+        );
+        for entry in &self.system_commands {
+            ensure!(jobs::sandbox::valid_command(entry), "系统命令无效：{entry}");
+        }
         ensure!(
             self.install_script.len() <= 16384 && !self.install_script.contains('\0'),
             "安装脚本不能包含空字符或超过 16 KiB"
@@ -918,6 +929,48 @@ mod tests {
     }
 
     #[test]
+    fn system_commands_distinguish_defaults_from_an_empty_list() -> Result<()> {
+        let mut old = serde_json::to_value(Config::default())?;
+        old.as_object_mut().unwrap().remove("system_commands");
+        let mut config: Config = serde_json::from_value(old)?;
+        assert_eq!(config.system_commands, ["/usr/bin", "/usr/local/bin"]);
+        config.system_commands.clear();
+        config.validate()?;
+        let empty: Config = serde_json::from_value(serde_json::to_value(&config)?)?;
+        assert!(empty.system_commands.is_empty());
+        config.system_commands = vec![
+            "Xvfb".into(),
+            "/usr/local/bin/tool-2.0".into(),
+            "/bin/sh".into(),
+        ];
+        config.validate()?;
+        for invalid in [
+            "",
+            "Xvfb",
+            "/",
+            "/tmp",
+            "/data/key",
+            "/usr/bin/..",
+            "/usr/bin/../bin/id",
+            "/usr/bin/",
+            "bin/id",
+            ".",
+            "..",
+            "cat -n",
+            "a;b",
+            "*",
+            "a\0b",
+        ] {
+            config.system_commands.push(invalid.into());
+            assert!(config.validate().is_err(), "{invalid:?}");
+            config.system_commands.pop();
+        }
+        config.system_commands = (0..129).map(|n| format!("command{n}")).collect();
+        assert!(config.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn install_script_is_optional_and_bounded() -> Result<()> {
         let mut old = serde_json::to_value(Config::default())?;
         old.as_object_mut().unwrap().remove("install_script");
@@ -938,6 +991,7 @@ mod tests {
         let mut db = Store::open(&dir, &dir.join("tmpfs"))?;
         let mut config = db.config.clone();
         config.system_packages.push("libxml2".into());
+        config.system_commands = vec!["ffmpeg".into()];
         config.install_script = "playwright install chromium".into();
         let old = db.revision;
         db.update(config.clone(), old)?;
@@ -949,6 +1003,7 @@ mod tests {
         drop(db);
         let db = Store::open(&dir, &dir.join("tmpfs"))?;
         assert_eq!(db.config.system_packages, ["libxml2"]);
+        assert_eq!(db.config.system_commands, ["ffmpeg"]);
         assert_eq!(db.config.install_script, "playwright install chromium");
         let status: String = db
             .sql

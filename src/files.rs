@@ -818,6 +818,7 @@ mod tests {
         assert!(content(&dir.join("raw"))?.1.is_none());
         let mut bytes = Vec::new();
         let config = Config {
+            system_commands: vec!["ffmpeg".into()],
             install_script: "playwright install chromium".into(),
             install_script_confirmed: true,
             ..Config::default()
@@ -826,6 +827,7 @@ mod tests {
         let dst = dir.join("copy");
         fs::create_dir(&dst)?;
         let restored = unpack(Cursor::new(bytes), &dst, true)?.unwrap();
+        assert_eq!(restored.system_commands, config.system_commands);
         assert_eq!(restored.install_script, config.install_script);
         assert!(!restored.install_script_confirmed);
         assert_eq!(content(&dst.join("ok.py"))?.1.as_deref(), Some("first"));

@@ -125,6 +125,7 @@ impl Job {
 
 struct Execution {
     task: Task,
+    system_commands: Vec<String>,
     root: PathBuf,
     env: BTreeMap<String, String>,
     masks: Vec<String>,
@@ -152,7 +153,8 @@ async fn start(app: &App, id: String, source: &'static str) -> Api<i64> {
         let (progress,rx)=watch::channel(false);
         let output=Buffer::default();
         jobs.insert(rid,Job{cancel,text:output.clone(),progress:rx});
-        Ok((rid,Execution{task,root:db.root.clone(),env,masks,output,progress},stop))
+        let system_commands = db.config.system_commands.clone();
+        Ok((rid,Execution{task,system_commands,root:db.root.clone(),env,masks,output,progress},stop))
     }).await?;
     app.changed();
     tokio::spawn(finish(app.clone(), rid, run, stop, source));
@@ -333,8 +335,16 @@ impl Execution {
             .map(|d| files::resolve(&self.root, d))
             .collect::<Result<Vec<_>>>()?;
         cmd.env_clear();
-        let tmp = sandbox::apply(&mut cmd, data, &work, &self.root, file.as_deref(), &dirs)
-            .context("无法启用脚本隔离")?;
+        let tmp = sandbox::apply(
+            &mut cmd,
+            data,
+            &work,
+            &self.root,
+            file.as_deref(),
+            &dirs,
+            &self.system_commands,
+        )
+        .context("无法启用脚本隔离")?;
         if !self.task.cwd.is_empty() {
             let cwd = files::resolve(&work, &self.task.cwd)?;
             files::directory(&cwd, true)?;
@@ -614,6 +624,7 @@ mod tests {
                 "before":"test -f \"$SDECK_FILE\" || exit 1\necho \"$VAR\" > trace",
                 "after":"echo \"$@\" >> trace"
             }))?,
+            system_commands: sandbox::default_commands(),
             root,
             env: BTreeMap::from([("VAR".into(), "before".into())]),
             masks: vec![],
@@ -633,7 +644,68 @@ mod tests {
         run.task.before = " \n".into();
         run.task.after = "exit 2".into();
         assert!(!run.attempt(&data).await?);
-        assert_eq!(fs::read_to_string(trace)?, "failed\na b; $(echo c)\nmain\n");
+        assert_eq!(
+            fs::read_to_string(&trace)?,
+            "failed\na b; $(echo c)\nmain\n"
+        );
+        run.task.before = "/usr/bin/printf before > trace".into();
+        run.task.after = "/usr/bin/printf after >> trace".into();
+        run.system_commands.clear();
+        assert!(!run.attempt(&data).await?);
+        assert_eq!(fs::read_to_string(&trace)?, "");
+        run.system_commands.push("printf".into());
+        assert!(run.attempt(&data).await?);
+        assert_eq!(fs::read_to_string(trace)?, "beforemain\nafter");
+        fs::remove_dir_all(data)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn system_command_permissions_are_shared_across_runtimes() -> Result<()> {
+        use std::fs;
+        if sandbox::abi().is_err() {
+            return Ok(());
+        }
+        let data =
+            std::env::temp_dir().join(format!("sdeck-{}", u64::from_ne_bytes(auth::random())));
+        let work = data.join("work");
+        fs::create_dir_all(&work)?;
+        for (name, flag, code) in [
+            ("bash", "-c", "exec /usr/bin/printf ok"),
+            (
+                "python3",
+                "-c",
+                "import subprocess; subprocess.run(['/usr/bin/printf','ok'], check=True)",
+            ),
+            (
+                "node",
+                "-e",
+                "require('node:child_process').execFileSync('/usr/bin/printf',['ok'],{stdio:'inherit'})",
+            ),
+        ] {
+            let Ok(runtime) = sandbox::runtime(name) else {
+                continue;
+            };
+            for (commands, allowed) in [
+                (sandbox::default_commands(), true),
+                (vec!["printf".into(), "sdeck-missing-command".into()], true),
+                (vec!["/usr/bin/printf".into()], true),
+                (vec!["/usr/bin/cat".into()], false),
+                (vec![], false),
+            ] {
+                let mut cmd = Command::new(&runtime);
+                cmd.env_clear().args([flag, code]);
+                let _tmp = sandbox::apply(&mut cmd, &data, &work, &data, None, &[], &commands)?;
+                let out = cmd.output().await?;
+                assert_eq!(
+                    out.status.success(),
+                    allowed,
+                    "{name} {commands:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert_eq!(out.stdout, if allowed { "ok" } else { "" }.as_bytes());
+            }
+        }
         fs::remove_dir_all(data)?;
         Ok(())
     }
@@ -701,6 +773,7 @@ mod tests {
             &root,
             Some(&file),
             &[root.join("shared")],
+            &sandbox::default_commands(),
         );
         if sandbox::abi().is_ok() {
             result?;
@@ -754,7 +827,16 @@ subprocess.run(["/usr/bin/chromium", "--version"], check=True)
         )?;
         let mut cmd = task_command(&data, Some(&file), "")?;
         cmd.env_clear();
-        let tmp = sandbox::apply(&mut cmd, &data, &work, &root, Some(&file), &[])?.unwrap();
+        let tmp = sandbox::apply(
+            &mut cmd,
+            &data,
+            &work,
+            &root,
+            Some(&file),
+            &[],
+            &sandbox::default_commands(),
+        )?
+        .unwrap();
         let out = cmd
             .env("HOME", &work)
             .env("TMPDIR", &tmp.0)
@@ -809,7 +891,15 @@ subprocess.run(["/usr/bin/chromium", "--version"], check=True)
             exit 0
         "#,
         );
-        let result = sandbox::apply(&mut cmd, &dir, &work, &dir, Some(&source), &[common]);
+        let result = sandbox::apply(
+            &mut cmd,
+            &dir,
+            &work,
+            &dir,
+            Some(&source),
+            &[common],
+            &sandbox::default_commands(),
+        );
         if sandbox::abi().is_ok() {
             result?;
             let out = cmd.output().await?;
@@ -836,7 +926,7 @@ pub(crate) mod sandbox {
         io,
         os::{
             fd::{AsRawFd, FromRawFd, OwnedFd},
-            unix::fs::OpenOptionsExt,
+            unix::fs::{OpenOptionsExt, PermissionsExt},
         },
         path::{Path, PathBuf},
     };
@@ -852,6 +942,26 @@ pub(crate) mod sandbox {
     const TRUNCATE: u64 = 1 << 14;
     const WORK: u64 =
         TREE | WRITE | TRUNCATE | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 13);
+    const BIN_DIRS: [&str; 3] = ["/usr/local/bin", "/usr/bin", "/bin"];
+
+    pub fn default_commands() -> Vec<String> {
+        vec!["/usr/bin".into(), "/usr/local/bin".into()]
+    }
+
+    pub fn valid_command(entry: &str) -> bool {
+        if BIN_DIRS.contains(&entry) {
+            return true;
+        }
+        let name = match entry.rsplit_once('/') {
+            Some((dir, name)) if BIN_DIRS.contains(&dir) => name,
+            Some(_) => return false,
+            None => entry,
+        };
+        !matches!(name, "" | "." | "..")
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    }
 
     #[repr(C, packed)]
     struct PathRule {
@@ -897,6 +1007,43 @@ pub(crate) mod sandbox {
 
         fn allow_task_path(&self, path: &Path, access: u64) -> io::Result<()> {
             self.add(crate::files::open_no_links(path, libc::O_PATH)?, access)
+        }
+
+        fn allow_command(&self, entry: &str, data: &Path) -> Result<()> {
+            let dir = BIN_DIRS.contains(&entry);
+            let path = if entry.starts_with('/') {
+                PathBuf::from(entry)
+            } else {
+                let Some(path) = BIN_DIRS
+                    .iter()
+                    .map(|d| Path::new(d).join(entry))
+                    .find(|p| p.is_file())
+                else {
+                    return Ok(());
+                };
+                path
+            };
+            let real = match path.canonicalize() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                result => result?,
+            };
+            if dir {
+                ensure!(
+                    BIN_DIRS.iter().any(|d| real == Path::new(d)) && !data.starts_with(&real),
+                    "系统命令目录无效或与数据目录重叠：{entry}"
+                );
+            } else if !BIN_DIRS.iter().any(|d| real.starts_with(d)) {
+                return Ok(());
+            }
+            ensure!(!real.starts_with(data), "系统命令与数据目录重叠：{entry}");
+            let file = crate::files::open_no_links(&real, libc::O_PATH)?;
+            let meta = file.metadata()?;
+            if (dir && meta.is_dir())
+                || (!dir && meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            {
+                self.add(file, READ | EXEC)?;
+            }
+            Ok(())
         }
 
         fn add(&self, file: std::fs::File, access: u64) -> io::Result<()> {
@@ -1017,6 +1164,7 @@ pub(crate) mod sandbox {
         root: &Path,
         script: Option<&Path>,
         dirs: &[PathBuf],
+        system_commands: &[String],
     ) -> Result<Option<crate::files::Staged>> {
         let project = script.and_then(Path::parent).filter(|&dir| dir != root);
         cmd.current_dir(project.unwrap_or(work));
@@ -1034,32 +1182,19 @@ pub(crate) mod sandbox {
             rules.allow_task_path(file, READ | EXEC)?;
         }
         let mut search = vec![data.join(crate::packages::venv()).join("bin")];
-        let shell = program.file_name().is_some_and(|p| p == "bash");
-        if shell || project.is_some() {
-            for name in ["node", "python3", "java"] {
-                if let Ok(path) = runtime(name) {
-                    rules.allow(&path, READ | EXEC)?;
-                    search.push(path.parent().unwrap().to_owned());
-                }
+        search.extend(BIN_DIRS.map(PathBuf::from));
+        for entry in system_commands {
+            rules.allow_command(entry, data)?;
+        }
+        let java = runtime("java");
+        let runtimes = ["bash", "node", "python3"].map(runtime);
+        for path in runtimes.iter().chain([&java]).flatten() {
+            rules.allow(path, READ | EXEC)?;
+            let dir = path.parent().unwrap();
+            if !search.iter().any(|p| p == dir) {
+                search.push(dir.to_owned());
             }
         }
-        if shell {
-            for bin in ["/usr/bin", "/usr/local/bin"] {
-                let bin = Path::new(bin);
-                if bin.is_dir() {
-                    ensure!(!data.starts_with(bin), "数据目录与系统命令目录重叠");
-                    rules.allow(bin, READ | EXEC)?;
-                }
-            }
-        } else if project.is_some() {
-            for interpreter in ["/bin/sh", "/bin/bash", "/usr/bin/env"] {
-                let path = Path::new(interpreter);
-                if path.is_file() {
-                    rules.allow(path, READ | EXEC)?;
-                }
-            }
-        }
-        search.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(PathBuf::from));
         if chromium {
             rules.allow(Path::new("/proc/cpuinfo"), READ)?;
             let config = Path::new("/etc/chromium.d");
@@ -1069,16 +1204,6 @@ pub(crate) mod sandbox {
                     "数据目录与 Chromium 配置目录重叠"
                 );
                 rules.allow(config, TREE)?;
-            }
-            if !shell {
-                for name in [
-                    "chromium", "sh", "uname", "grep", "expr", "find", "findmnt", "ls", "tr", "cut",
-                ] {
-                    let path = Path::new("/usr/bin").join(name);
-                    if path.is_file() {
-                        rules.allow(&path, READ | EXEC)?;
-                    }
-                }
             }
         }
         rules.allow_task_path(work, if chromium { writable | MAKE_SOCK } else { WORK })?;
@@ -1111,10 +1236,7 @@ pub(crate) mod sandbox {
                 rules.allow(path, TREE)?;
             }
         }
-        if program
-            .file_name()
-            .is_some_and(|p| p == "java" || p == "bash")
-            && let Ok(java) = runtime("java")
+        if let Ok(java) = java
             && let Ok(real) = java.canonicalize()
             && let Some(home) = real.parent().and_then(Path::parent)
         {

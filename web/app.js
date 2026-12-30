@@ -517,8 +517,10 @@ function deps() {
   )
 }
 function settings() {
+  const commands = cfg.system_commands.map((item) => `<code class="badge">${html(item)}</code>`).join('')
   return (
-    title('系统设置', '管理会话、数据保留与备份。') +
+    title('系统设置', '管理任务权限、会话、数据保留与备份。') +
+    panel('系统命令权限', `<div class="row libraries">${commands || '<small>仅保留任务和运行环境的基础权限</small>'}</div>`, btn('systemCommands', '编辑')) +
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
@@ -1093,6 +1095,23 @@ function configure() {
     },
   )
 }
+function systemCommands() {
+  modal(
+    '系统命令权限',
+    `<small>所有脚本、自定义命令和前后置命令共用此清单。保存后对新启动的任务生效。</small>
+    <div class="command">
+      <div class="row"><label for="systemCommands">允许的目录或命令 · 每行一项</label><span class="spacer"></span><button id="resetCommands" class="link" type="button">恢复默认</button></div>
+      <textarea id="systemCommands" name="system_commands" rows="6" spellcheck="false" autocapitalize="off" placeholder="ffmpeg&#10;/usr/bin/Xvfb">${html(cfg.system_commands.join('\n'))}</textarea>
+    </div>
+    <small>支持 /usr/local/bin、/usr/bin 和 /bin。授权目录会允许读取和执行其中的所有程序，包括以后安装的程序。只允许个别命令时，请移除目录，填写命令名或完整路径，区分大小写。</small>
+    <small>清空后仍保留任务文件、Bash、Python 3、Node.js、Java 和依赖目录的基础权限。此处不安装软件，也不授予其他目录的读写权限。</small>`,
+    (v) => {
+      const system_commands = [...new Set(v.system_commands.split('\n').map((s) => s.trim()).filter(Boolean))]
+      return persist({ ...cfg, system_commands }, formRevision)
+    },
+  )
+  $('#resetCommands').onclick = () => (form.elements.system_commands.value = '/usr/bin\n/usr/local/bin')
+}
 function proxySettings() {
   const current = state.install_proxy
   modal(
@@ -1354,6 +1373,8 @@ async function action(act, id) {
     case 'prefs':
       configure()
       break
+    case 'systemCommands':
+      return systemCommands()
     case 'reinstall':
     case 'uninstall': {
       const { runtime, name, version } = packages.items[id]
