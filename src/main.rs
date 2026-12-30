@@ -34,6 +34,7 @@ struct Panel {
     auth: auth::OAuth,
     http: reqwest::Client,
     data: PathBuf,
+    deps: PathBuf,
     db: Mutex<store::Store>,
     jobs: Mutex<HashMap<i64, jobs::Job>>,
     schedule: Notify,
@@ -243,11 +244,14 @@ async fn serve() -> Result<()> {
     files::protect_panel(&data)?;
     let db = store::Store::open(&data, &logs)?;
     files::prepare_tasks(&data, &db.root)?;
+    let deps = env::temp_dir().join("sdeck-deps");
+    let _deps_lock = packages::prepare(&deps)?;
     let app = Arc::new(Panel {
         auth,
         http,
         db: Mutex::new(db),
         data,
+        deps,
         jobs: Mutex::default(),
         schedule: Notify::new(),
         events: watch::channel(0).0,

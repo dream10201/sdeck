@@ -2,16 +2,34 @@ use crate::{Api, App, Error, files, jobs};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
 use reqwest::Url;
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     env, fs,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     process::Stdio,
     time::Duration,
 };
 use tokio::{io::AsyncReadExt, net::unix::pipe, process::Command, task::JoinHandle};
+
+pub fn prepare(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir)?;
+    let lock = files::open_no_links(dir, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    lock.try_lock().context("依赖目录正在使用")?;
+    let info = lock.metadata()?;
+    ensure!(
+        info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o022 == 0,
+        "依赖目录权限异常"
+    );
+    if info.gid() != crate::runner::UID {
+        std::os::unix::fs::fchown(&lock, None, Some(crate::runner::UID))?;
+    }
+    lock.set_permissions(fs::Permissions::from_mode(0o710))?;
+    Ok(lock)
+}
 
 pub fn proxy_url(value: &str) -> Result<Url> {
     let address = value.strip_suffix('/').unwrap_or(value);
@@ -156,6 +174,7 @@ async fn install_script(data: &Path, script: &str, proxy: Option<&Url>) -> Resul
     }
     let work = files::resolve(data, "browsers")?;
     fs::create_dir_all(&work)?;
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o755))?;
     let path = env::var_os("PATH").unwrap_or_default();
     let search = [
         data.join(venv()).join("bin"),
@@ -359,6 +378,8 @@ pub struct Installs {
     system: Option<Completed>,
     last: Option<Completed>,
     revision: u64,
+    #[serde(skip)]
+    restore: bool,
 }
 
 impl Installs {
@@ -418,6 +439,8 @@ async fn execute(app: &App, job: &Install) -> Result<()> {
                 *job == Install::system(&db.config),
                 "启动安装配置已变化，请重新提交"
             );
+        } else {
+            ensure!(!db.installs.restore, "依赖清单尚未恢复，请先重试启动安装");
         }
         db.install_proxy(&db.config)?
     };
@@ -425,9 +448,13 @@ async fn execute(app: &App, job: &Install) -> Result<()> {
         Install::System { packages, script } => {
             tokio::time::timeout(Duration::from_secs(600), async {
                 install_apt(app, packages, proxy.as_ref()).await?;
+                if app.db.lock().unwrap().installs.restore {
+                    restore(app, proxy.as_ref()).await?;
+                    app.db.lock().unwrap().installs.restore = false;
+                }
                 if let Some(script) = script {
                     stage(app, SCRIPT_STAGE);
-                    install_script(&app.data, script, proxy.as_ref()).await?;
+                    install_script(&app.deps, script, proxy.as_ref()).await?;
                 }
                 Ok(())
             })
@@ -490,7 +517,16 @@ fn start_next(app: App) -> JoinHandle<()> {
 pub fn startup(app: &App) -> Result<Option<JoinHandle<()>>> {
     let mut db = app.db.lock().unwrap();
     let job = Install::system(&db.config);
-    if matches!(&job, Install::System { packages, script: None } if packages.is_empty()) {
+    db.installs.restore =
+        db.sql
+            .query_row("SELECT EXISTS(SELECT 1 FROM dependencies)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+            || app.data.join("package.json").is_file()
+            || app.data.join(venv()).join("lib").is_dir();
+    if !db.installs.restore
+        && matches!(&job, Install::System { packages, script: None } if packages.is_empty())
+    {
         return Ok(None);
     }
     db.installs.push(job)?;
@@ -533,6 +569,7 @@ fn manager(dir: &Path, program: &str) -> Command {
     cmd.env_clear()
         .env("PATH", env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("npm_config_cache", dir.join(".npm"))
         .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
         .env("PIP_NO_CACHE_DIR", "1")
         .env("npm_config_update_notifier", "false")
@@ -560,8 +597,126 @@ async fn invoke(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-pub async fn list(State(app): State<App>) -> Api {
+async fn ensure_venv(app: &App) -> Result<()> {
+    let dir = venv();
+    if !app.deps.join(&dir).join("bin/pip").is_file() {
+        stage(app, "创建 Python 虚拟环境");
+        let mut cmd = manager(&app.deps, "python3");
+        cmd.args(["-m", "venv", &dir]);
+        run_install(cmd, "创建 Python 虚拟环境", None).await?;
+    }
+    Ok(())
+}
+
+async fn python_versions(dir: &Path, source: Option<&Path>) -> Result<String> {
+    let mut args = vec!["-m", "pip", "list", "--format=freeze", "--exclude=pip"];
+    if let Some(path) = source {
+        args.extend([
+            "--path",
+            path.to_str().context("Python 依赖路径不是 UTF-8")?,
+        ]);
+    }
+    invoke(dir, &python(), &args).await
+}
+
+fn save_node(app: &App) -> Result<()> {
+    let manifest = fs::read_to_string(app.deps.join("package.json"))?;
+    let lockfile = fs::read_to_string(app.deps.join("package-lock.json"))?;
+    app.db.lock().unwrap().sql.execute(
+        "INSERT INTO dependencies(id,manifest,lockfile) VALUES(1,?,?)
+         ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest,lockfile=excluded.lockfile",
+        (&manifest, &lockfile),
+    )?;
+    Ok(())
+}
+
+async fn import_dependencies(app: &App) -> Result<()> {
     let data = &app.data;
+    let read = |name: &str| -> Result<Option<String>> {
+        let path = files::resolve(data, name)?;
+        Ok(path
+            .try_exists()?
+            .then(|| fs::read_to_string(path))
+            .transpose()?)
+    };
+    let manifest = read("package.json")?;
+    let lockfile = read("package-lock.json")?;
+    let mut versions = String::new();
+    let lib = files::resolve(data, &format!("{}/lib", venv()))?;
+    if lib.is_dir() {
+        for entry in fs::read_dir(lib)? {
+            let site = entry?.path().join("site-packages");
+            if site.is_dir() {
+                ensure_venv(app).await?;
+                versions = python_versions(&app.deps, Some(&site)).await?;
+                break;
+            }
+        }
+    }
+    // Node searches the script's ancestors before the shared module directory.
+    let modules = data.join("node_modules");
+    if manifest.is_some() && modules.is_dir() {
+        let old = data.join("node_modules.old");
+        ensure!(!old.try_exists()?, "请先移走旧的 node_modules.old");
+        fs::rename(modules, old)?;
+    }
+    app.db.lock().unwrap().sql.execute(
+        "INSERT INTO dependencies(id,manifest,lockfile,python) VALUES(1,?,?,?)",
+        (&manifest, &lockfile, &versions),
+    )?;
+    Ok(())
+}
+
+async fn restore(app: &App, proxy: Option<&Url>) -> Result<()> {
+    stage(app, "读取依赖清单");
+    let load = || {
+        app.db.lock().unwrap().sql.query_row(
+            "SELECT manifest,lockfile,python FROM dependencies WHERE id=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+    };
+    let (manifest, lockfile, versions) = match load().optional()? {
+        Some(row) => row,
+        None => {
+            import_dependencies(app).await?;
+            load()?
+        }
+    };
+    if let Some(manifest) = manifest {
+        stage(app, "恢复 Node.js 依赖");
+        fs::write(app.deps.join("package.json"), manifest)?;
+        let mut cmd = manager(&app.deps, "npm");
+        if let Some(lock) = &lockfile {
+            fs::write(app.deps.join("package-lock.json"), lock)?;
+            cmd.arg("ci");
+        } else {
+            cmd.arg("install");
+        }
+        run_install(cmd, "npm", proxy).await?;
+        if lockfile.is_none() {
+            save_node(app)?;
+        }
+    }
+    if !versions.is_empty() {
+        ensure_venv(app).await?;
+        stage(app, "恢复 Python 依赖");
+        let mut cmd = manager(&app.deps, &python());
+        cmd.args(["-m", "pip", "install", "--no-deps", "--"])
+            .args(versions.lines());
+        run_install(cmd, "pip", proxy).await?;
+    }
+    Ok(())
+}
+
+pub async fn list(State(app): State<App>) -> Api {
+    let data = &app.deps;
     let names = app.db.lock().unwrap().config.system_packages.clone();
     let executable = python();
     let (node, python, missing) = tokio::try_join!(
@@ -597,17 +752,11 @@ pub async fn list(State(app): State<App>) -> Api {
 }
 
 async fn change_language(app: &App, req: &Change, proxy: Option<&Url>) -> Result<()> {
-    let data = &app.data;
+    let data = &app.deps;
     let (mut cmd, args, label) = match req.runtime {
         Runtime::Python => {
-            let dir = venv();
-            if !data.join(&dir).join("bin/pip").is_file() {
-                stage(app, "创建 Python 虚拟环境");
-                let mut cmd = manager(data, "python3");
-                cmd.args(["-m", "venv", &dir]);
-                run_install(cmd, "创建 Python 虚拟环境", None).await?;
-                stage(app, "运行 pip");
-            }
+            ensure_venv(app).await?;
+            stage(app, "运行 pip");
             let args: &[&str] = match req.action {
                 Action::Install => &["-m", "pip", "install", "--upgrade"],
                 Action::Reinstall => &["-m", "pip", "install", "--force-reinstall"],
@@ -625,7 +774,19 @@ async fn change_language(app: &App, req: &Change, proxy: Option<&Url>) -> Result
         }
     };
     cmd.args(args).args(&req.packages);
-    run_install(cmd, label, proxy).await
+    run_install(cmd, label, proxy).await?;
+    match req.runtime {
+        Runtime::Node => save_node(app)?,
+        Runtime::Python => {
+            let versions = python_versions(data, None).await?;
+            app.db.lock().unwrap().sql.execute(
+                "INSERT INTO dependencies(id,python) VALUES(1,?)
+                 ON CONFLICT(id) DO UPDATE SET python=excluded.python",
+                [versions],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -366,6 +366,7 @@ impl Store {
             PRAGMA logs.auto_vacuum=FULL;
             PRAGMA logs.cache_size=-512;
             CREATE TABLE IF NOT EXISTS config(id INTEGER PRIMARY KEY, body TEXT NOT NULL, root TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS dependencies(id INTEGER PRIMARY KEY, manifest TEXT, lockfile TEXT, python TEXT NOT NULL DEFAULT '');
             CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, created INTEGER, kind TEXT, body TEXT, seen INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS logs.runs(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,name TEXT,started INTEGER,
                 duration INTEGER,status TEXT,source TEXT,output BLOB);

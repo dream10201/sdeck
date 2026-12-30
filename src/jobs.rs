@@ -266,7 +266,7 @@ fn runtime(name: &str) -> Result<PathBuf> {
         .with_context(|| format!("找不到 {name}"))
 }
 
-fn task_command(data: &FilePath, file: Option<&FilePath>, command: &str) -> Result<Command> {
+fn task_command(deps: &FilePath, file: Option<&FilePath>, command: &str) -> Result<Command> {
     if !command.trim().is_empty() {
         let mut shell = Command::new(runtime("bash")?);
         shell.args(["--noprofile", "--norc", "-c", command, "sdeck"]);
@@ -280,7 +280,7 @@ fn task_command(data: &FilePath, file: Option<&FilePath>, command: &str) -> Resu
         .to_ascii_lowercase();
     let mut cmd = match ext.as_str() {
         "py" => {
-            let python = data.join(crate::packages::python());
+            let python = deps.join(crate::packages::python());
             let mut cmd = Command::new(if python.is_file() {
                 python
             } else {
@@ -324,12 +324,12 @@ impl Execution {
         }
     }
 
-    async fn execute(&self, data: &FilePath, command: &str) -> Result<bool> {
+    async fn execute(&self, deps: &FilePath, command: &str) -> Result<bool> {
         let path = &self.task.path;
         let file = (!path.is_empty())
             .then(|| files::resolve(&self.root, path))
             .transpose()?;
-        let task = task_command(data, file.as_deref(), command)?;
+        let task = task_command(deps, file.as_deref(), command)?;
         let mut cmd = crate::runner::command(&task);
         let home = FilePath::new(files::TASK_TMP).join(&self.task.id);
         files::directory(&home, true)?;
@@ -343,20 +343,20 @@ impl Execution {
         }
         let path = std::env::var_os("PATH").unwrap_or_default();
         let search = [
-            data.join(crate::packages::venv()).join("bin"),
-            data.join("node_modules/.bin"),
+            deps.join(crate::packages::venv()).join("bin"),
+            deps.join("node_modules/.bin"),
         ]
         .into_iter()
         .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
         cmd.env("PATH", std::env::join_paths(search)?)
-            .env("PLAYWRIGHT_BROWSERS_PATH", data.join("browsers"));
+            .env("PLAYWRIGHT_BROWSERS_PATH", deps.join("browsers"));
         let (send, mut read) = pipe::pipe()?;
         let fd = send.into_blocking_fd()?;
         cmd.env("HOME", &home)
             .env("TMPDIR", "/tmp")
             .env("LANG", "C.UTF-8")
             .env("TZ", std::env::var("TZ").unwrap_or_else(|_| "UTC".into()))
-            .env("NODE_PATH", data.join("node_modules"))
+            .env("NODE_PATH", deps.join("node_modules"))
             .envs(&self.env)
             .env(
                 "SDECK_FILE",
@@ -414,19 +414,19 @@ impl Execution {
         Ok(status.success())
     }
 
-    async fn attempt(&self, data: &FilePath) -> Result<bool> {
+    async fn attempt(&self, deps: &FilePath) -> Result<bool> {
         let t = &self.task;
-        let mut ok = t.before.trim().is_empty() || self.execute(data, &t.before).await?;
+        let mut ok = t.before.trim().is_empty() || self.execute(deps, &t.before).await?;
         if ok {
-            ok = self.execute(data, &t.command).await?;
+            ok = self.execute(deps, &t.command).await?;
         }
         if !t.after.trim().is_empty() {
-            ok &= self.execute(data, &t.after).await?;
+            ok &= self.execute(deps, &t.after).await?;
         }
         Ok(ok)
     }
 
-    async fn perform(&self, data: &FilePath, source: &str) -> &'static str {
+    async fn perform(&self, deps: &FilePath, source: &str) -> &'static str {
         let t = &self.task;
         if t.jitter > 0 && source != "手动" {
             sleep(Duration::from_secs(
@@ -441,9 +441,9 @@ impl Execution {
                 sleep(Duration::from_secs(t.interval)).await;
             }
             let result = if t.timeout == 0 {
-                Ok(self.attempt(data).await)
+                Ok(self.attempt(deps).await)
             } else {
-                tokio::time::timeout(Duration::from_secs(t.timeout), self.attempt(data)).await
+                tokio::time::timeout(Duration::from_secs(t.timeout), self.attempt(deps)).await
             };
             status = match result {
                 Ok(Ok(true)) => return "success",
@@ -467,7 +467,7 @@ async fn finish(app: App, id: i64, exec: Execution, mut stop: watch::Receiver<bo
     let status = tokio::select! {
         biased;
         _=stop.changed()=>{exec.append("\n[已停止]\n");"stopped"},
-        status=exec.perform(&app.data,source)=>status,
+        status=exec.perform(&app.deps,source)=>status,
     };
     let ms = start.elapsed().as_millis() as i64;
     exec.progress.send_replace(true);

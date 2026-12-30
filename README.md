@@ -9,11 +9,11 @@ Rust 任务调度面板，支持脚本、Linux 可执行文件、JAR 和自定�
 ```sh
 docker run -d --name sdeck --restart unless-stopped \
   -p 127.0.0.1:8052:8052 -v sdeck-data:/data \
-  --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
+  --tmpfs /tmp:rw,exec,nosuid,nodev,mode=1777 \
   --env-file .env ghcr.io/dream10201/sdeck:latest
 ```
 
-每次发布时拉取 Node.js Current 和 Python 3 的最新稳定镜像。Python 虚拟环境按主次版本隔离，跨版本升级后需要为新环境安装依赖。
+每次发布时拉取 Node.js Current 和 Python 3 的最新稳定镜像。`/tmp` 需要允许执行程序，并有足够空间容纳依赖、下载缓存和浏览器。
 
 ### 下载代理与后台安装
 
@@ -21,14 +21,16 @@ docker run -d --name sdeck --restart unless-stopped \
 
 依赖操作提交后在后台依次执行。「语言与依赖」显示队列、当前阶段和最近的执行结果，完成后自动刷新清单。失败信息写入消息记录。刷新或关闭页面不影响安装，服务重启会清空队列。
 
+面板安装、重装或卸载成功后，`sdeck.db` 保存 npm 的 `package.json`、`package-lock.json` 和 Python 包的具体版本。容器启动时使用 `npm ci` 和 pip 恢复依赖，需要能访问包源。恢复失败时保留原清单，可在「语言与依赖」中重试启动安装。
+
 ### 启动安装
 
-「语言与依赖 → 启动安装」可分别填写系统库和 Bash 安装脚本。点击「保存并执行」或启动服务时，先补装缺失的系统库，再运行脚本。两项均可留空，总限时 10 分钟。服务启动时，面板可用，调度器等待启动安装结束。
+「语言与依赖 → 启动安装」可分别填写系统库和 Bash 安装脚本。服务启动时先补装缺失的系统库，再恢复面板管理的 Node.js 和 Python 依赖，最后运行脚本。两项均可留空，总限时 10 分钟。启动安装期间面板可用，调度器等待安装结束。
 
 - 系统库每行填写一个 Debian 包名。APT 安装需要可写的容器根文件系统和 APT 所需的权限。移出清单不会卸载软件包。
 - 安装脚本、APT、npm 和 pip 以面板的 root 身份运行，可读写面板数据库和密钥。仅使用可信脚本和依赖。恢复备份会清除脚本的确认状态。标记为「待确认」的脚本需在「启动安装」中确认后才会执行。
-- 脚本使用 Bash 的 `-e -o pipefail`，工作目录为 `/data/browsers`，`HOME` 为 `/data`。启动时清空继承的环境变量，优先使用 Python 虚拟环境和 `node_modules/.bin` 中的命令。面板变量不注入安装脚本。
-- 安装 Python 或 Node.js 的 `playwright` 包后，可用 `playwright install chromium` 安装浏览器。具备 APT 安装权限时，`playwright install --with-deps chromium` 可同时安装系统依赖。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/data/browsers`，任务对该目录只有读取和执行权限。
+- 脚本使用 Bash 的 `-e -o pipefail`，工作目录为 `/tmp/sdeck-deps/browsers`，`HOME` 为 `/tmp/sdeck-deps`。启动时清空继承的环境变量，优先使用 Python 虚拟环境和 `node_modules/.bin` 中的命令。面板变量不注入安装脚本。
+- 安装 Python 或 Node.js 的 `playwright` 包后，在启动安装脚本中填写 `playwright install chromium`，每次容器启动时重新下载浏览器。具备 APT 安装权限时，`playwright install --with-deps chromium` 可同时安装系统依赖。安装脚本和任务共用 `PLAYWRIGHT_BROWSERS_PATH=/tmp/sdeck-deps/browsers`，任务对该目录只有读取和执行权限。
 
 ## 运行命令
 
@@ -108,11 +110,12 @@ TZ=Asia/Shanghai
 
 ## 数据
 
-- `/data` 必须是专用数据卷，支持 Linux 所有者和权限设置。首次升级会调整脚本和依赖的权限。旧配置中的系统命令清单和额外只读目录不再生效。
-- 使用上述 tmpfs 挂载时，容器重启会清空 `/tmp`，包括任务的 `HOME`。升级后不再使用 `/data/work`，原有文件保留在原处。
+- `/data` 必须是专用数据卷，支持 Linux 所有者、权限设置和目录锁。升级前先停止旧实例。
+- 数据库中没有依赖清单时，首次启动会导入旧卷中的 npm 清单、锁文件和当前 Python 主次版本虚拟环境的已装包版本。导入时将旧的 `/data/node_modules` 改名为 `node_modules.old`，其他旧文件保留在原处。
+- 使用上述 tmpfs 挂载时，容器重启会清空 `/tmp`，包括任务的 `HOME` 和 `/tmp/sdeck-deps` 下的 Node.js 依赖、Python 虚拟环境、npm 缓存和浏览器。升级后不再使用 `/data/work`。
 - 执行记录和输出默认存放在 `/dev/shm` 的 tmpfs 中，容器重启后清空。日志库按条数和 24 MiB 容量清理最旧的已结束记录，运行中的记录保留。`SDECK_LOG_DIR` 可指定其他日志目录。
 - 登录、调度和通知消息保存在 `/data/sdeck.db`。
-- 面板 ZIP 备份包含配置和所有任务文件，不包含密钥、历史、临时目录和依赖。跨实例恢复加密数据需要原 `/data/key`。
+- 面板 ZIP 备份包含配置和所有任务文件，不包含密钥、历史、临时目录和依赖清单。跨实例恢复加密数据需要原 `/data/key`。
 - SDeck 使用独立数据格式，不直接读取白虎面板数据库或备份。
 - Cron 支持五段和含秒的六段表达式。超时、重试间隔和随机延迟的单位为秒。
 

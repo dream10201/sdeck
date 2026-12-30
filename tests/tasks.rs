@@ -13,7 +13,7 @@ use std::{
 };
 
 struct Panel {
-    data: PathBuf,
+    temp: PathBuf,
     process: Child,
     homes: Vec<PathBuf>,
 }
@@ -22,7 +22,7 @@ impl Drop for Panel {
     fn drop(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
-        let _ = fs::remove_dir_all(&self.data);
+        let _ = fs::remove_dir_all(&self.temp);
         for home in &self.homes {
             let _ = fs::remove_dir_all(home);
         }
@@ -34,8 +34,10 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
     if unsafe { libc::geteuid() } != 0 {
         return Ok(());
     }
-    let data = std::env::temp_dir().join(format!("sdeck-uid-{}", std::process::id()));
-    fs::create_dir(&data)?;
+    let temp = std::env::temp_dir().join(format!("sdeck-uid-{}", std::process::id()));
+    fs::create_dir(&temp)?;
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o755))?;
+    let data = temp.join("data");
     let project = data.join("scripts/demo");
     fs::create_dir_all(&project)?;
     let script = project.join("main.sh");
@@ -55,6 +57,8 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         done
         test "$(cat "$PLAYWRIGHT_BROWSERS_PATH/file")" = shared
         test ! -w "$PLAYWRIGHT_BROWSERS_PATH/file"
+        test "$(cat "$NODE_PATH/version")" = locked
+        test ! -w "$NODE_PATH"
         touch "$HOME/created"
         chmod 600 "$HOME/created"
         echo main >> trace
@@ -66,8 +70,20 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o600))?;
     symlink("../../key", project.join("private"))?;
     fs::write(data.join("scripts/root.sh"), "echo main >> trace")?;
-    fs::create_dir(data.join("browsers"))?;
-    fs::write(data.join("browsers/file"), "shared")?;
+    let npm = temp.join("npm");
+    fs::write(
+        &npm,
+        r#"#!/bin/sh
+        set -eu
+        test "$*" = "--prefix $PWD ci"
+        test "$npm_config_cache" = "$PWD/.npm"
+        test "$(cat package.json)" = manifest
+        mkdir node_modules
+        cp package-lock.json node_modules/version
+        chmod 644 node_modules/version
+    "#,
+    )?;
+    fs::set_permissions(npm, fs::Permissions::from_mode(0o755))?;
     fs::write(data.join("key"), [0u8; 32])?;
     fs::set_permissions(data.join("key"), fs::Permissions::from_mode(0o644))?;
     let id = |name: &str| format!("test-{}-{name}", std::process::id());
@@ -101,9 +117,12 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
     }
     let config = json!({
         "tasks":tasks,"variables":[],"channels":[],"session_hours":168,"page_size":20,
+        "install_script_confirmed":true,"install_script":"test -f \"$NODE_PATH/version\" && echo shared > file",
         "history_limit":10000,"message_limit":500,"system_commands":["/usr/bin"]
     });
     let db = Connection::open(data.join("sdeck.db"))?;
+    db.execute_batch("CREATE TABLE dependencies(id INTEGER PRIMARY KEY, manifest TEXT, lockfile TEXT, python TEXT NOT NULL DEFAULT '');
+        INSERT INTO dependencies VALUES(1,'manifest','locked','');")?;
     db.execute(
         "CREATE TABLE config(id INTEGER PRIMARY KEY, body TEXT NOT NULL, root TEXT NOT NULL)",
         [],
@@ -115,7 +134,11 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
     drop(db);
     let process = Command::new(env!("CARGO_BIN_EXE_sdeck"))
         .env_clear()
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env(
+            "PATH",
+            format!("{}:/usr/local/bin:/usr/bin:/bin", temp.display()),
+        )
+        .env("TMPDIR", &temp)
         .env("SDECK_DATA", &data)
         .env("SDECK_LOG_DIR", data.join("logs"))
         .env("SDECK_LISTEN", "127.0.0.1:0")
@@ -128,11 +151,10 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         .env("OAUTH_ALLOWED_IDS", "1")
         .spawn()?;
     let mut panel = Panel {
-        data,
+        temp,
         process,
         homes,
     };
-    let data = &panel.data;
     let info = fs::metadata(data.join("sdeck.db"))?;
     let path = data.join(format!("logs/sdeck-{}-{}/runs.db", info.dev(), info.ino()));
     let deadline = Instant::now() + Duration::from_secs(12);
@@ -180,10 +202,20 @@ fn tasks_drop_privileges_and_reap_detached_processes() -> Result<()> {
         }
         break;
     }
-    assert!(!data.join("work").exists());
-    assert!(!data.join(".lock").exists());
+    for name in [
+        "work",
+        ".lock",
+        "browsers",
+        "node_modules",
+        "package.json",
+        "package-lock.json",
+        ".npm",
+        "venv",
+    ] {
+        assert!(!data.join(name).exists());
+    }
     assert!(matches!(
-        fs::File::open(data)?.try_lock(),
+        fs::File::open(&data)?.try_lock(),
         Err(fs::TryLockError::WouldBlock)
     ));
     for dir in [

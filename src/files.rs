@@ -101,7 +101,7 @@ fn task_owner(file: &fs::File) -> io::Result<()> {
     fchown(file, Some(UID), Some(UID))
 }
 
-fn migrate_tree(path: &Path, writable: bool) -> Result<()> {
+fn migrate_tree(path: &Path) -> Result<()> {
     let file = open_no_links(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let meta = file.metadata()?;
     if meta.is_dir() {
@@ -109,7 +109,7 @@ fn migrate_tree(path: &Path, writable: bool) -> Result<()> {
             let item = item?;
             let kind = item.file_type()?;
             if kind.is_dir() || kind.is_file() {
-                migrate_tree(&path.join(item.file_name()), writable)?;
+                migrate_tree(&path.join(item.file_name()))?;
             }
         }
     } else {
@@ -120,13 +120,8 @@ fn migrate_tree(path: &Path, writable: bool) -> Result<()> {
         );
     }
     let executable = meta.is_dir() || meta.mode() & 0o111 != 0;
-    let mode = if writable {
-        task_owner(&file)?;
-        if executable { 0o700 } else { 0o600 }
-    } else {
-        fchown(&file, Some(0), Some(UID))?;
-        if executable { 0o750 } else { 0o640 }
-    };
+    task_owner(&file)?;
+    let mode = if executable { 0o700 } else { 0o600 };
     file.set_permissions(fs::Permissions::from_mode(mode))?;
     Ok(())
 }
@@ -167,29 +162,12 @@ pub fn prepare_tasks(data: &Path, root: &Path) -> Result<()> {
         tmp.uid() == UID && tmp.mode() & 0o077 == 0,
         "{TASK_TMP} 必须由任务用户独占"
     );
-    let browsers = data.join("browsers");
-    if !browsers.try_exists()? {
-        fs::create_dir(&browsers)?;
-        fs::set_permissions(&browsers, fs::Permissions::from_mode(0o755))?;
-    }
     let info = root.symlink_metadata()?;
     ensure!(info.is_dir(), "无效的脚本目录 {}", root.display());
     if info.uid() != UID {
-        migrate_tree(root, true)?;
+        migrate_tree(root)?;
     }
     if meta.gid() != UID || meta.uid() != 0 || meta.mode() & 0o7777 != 0o710 {
-        for entry in fs::read_dir(data)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if matches!(
-                name.as_ref(),
-                "browsers" | "node_modules" | "venv" | "package.json"
-            ) || name.starts_with("venv-")
-            {
-                migrate_tree(&entry.path(), false)?;
-            }
-        }
         fchown(&base, Some(0), Some(UID))?;
         base.set_permissions(fs::Permissions::from_mode(0o710))?;
     }

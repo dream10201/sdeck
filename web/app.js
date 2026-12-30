@@ -456,15 +456,15 @@ function installStatus() {
   for (const result of [last, system].filter(Boolean).sort((a, b) => b.time - a.time)) {
     const { job, error, time, stage } = result
     if (!job.runtime && queue.some((item) => !item.runtime)) continue
-    if (!job.runtime && !cfg.system_packages.length && !cfg.install_script.trim()) continue
     rows.push(row(job, error ? 'failure' : 'success', error ? '失败' : '已完成', `${error ? stage + ' · ' : ''}${date(time)}`, error))
+    if (!job.runtime && error) rows.push(btn('retryStartup', '重试启动安装'))
   }
   return rows.length ? panel('安装状态', `<div role="status">${rows.join('')}</div>`) : ''
 }
 function deps() {
   const heading = title(
     '语言与依赖',
-    '管理系统库和脚本依赖。',
+    '启动时按已保存的版本重新安装 Node.js 和 Python 依赖。',
     btn('proxy', state.install_proxy ? '下载代理 · 已启用' : '下载代理') +
       btn('libraries', '启动安装', '', '', 'packages') + add('安装依赖'),
   ) + installStatus()
@@ -490,7 +490,7 @@ function deps() {
       unconfirmed: ['failure', '待确认'],
       idle: ['', '未执行'],
       queued: ['running', '排队中'],
-      waiting: ['running', '等待系统库'],
+      waiting: ['running', '等待依赖'],
       running: ['running', '执行中'],
       success: ['success', '执行成功'],
       failure: ['failure', '执行失败'],
@@ -521,7 +521,7 @@ function settings() {
     `<div class="grid settings">
   ${panel('OAuth 2.0 身份登录', `<dl><dt>身份源</dt><dd>${html(state.provider)}</dd><dt>身份 ID</dt><dd>${html(state.user)}</dd><dt>回调地址</dt><dd><code>${html(state.callback)}</code></dd><dt>会话有效期</dt><dd>${cfg.session_hours} 小时</dd></dl>`)}
   ${panel('数据与会话', `<dl><dt>每页显示</dt><dd>${cfg.page_size} 条</dd><dt>执行记录上限</dt><dd>${cfg.history_limit} 条</dd><dt>消息记录上限</dt><dd>${cfg.message_limit} 条</dd></dl>`, btn('prefs', '编辑'))}
-  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、启动安装和通知配置。变量值、代理和通知地址需原数据密钥才能恢复。执行历史和依赖目录不包含在内。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
+  ${panel('备份与恢复', `<div class="body"><p>备份包含脚本、任务、变量、启动安装和通知配置。变量值、代理和通知地址需原数据密钥才能恢复。备份不包含执行历史、依赖清单和已安装的包。</p><div class="row"><a class="btn primary" href="/api/backup">下载备份</a>${btn('restore', '恢复备份')}</div></div>`)}
   ${panel('关于 SDeck', `<div class="body"><p>基于 <a href="https://github.com/engigu/baihu-panel">Baihu Panel 白虎面板</a> 重构</p><small>Copyright 2025 engigu · Apache License 2.0</small><a href="https://github.com/dream10201/sdeck">查看项目 →</a></div>`)}
   </div>`
   )
@@ -1101,7 +1101,7 @@ function startupInstall() {
     <small>APT 只补装缺失的包，需要 root 和可写的根文件系统。移出清单不会卸载软件包。</small>
     <label>安装脚本 · Bash<textarea name="install_script" rows="6" spellcheck="false" autocapitalize="off" maxlength="16384" placeholder="playwright install chromium">${html(cfg.install_script)}</textarea></label>
     <small class="danger">安装脚本及其调用的程序以 SDeck 运行用户 ${html(user)} 的权限执行，可读写面板数据库和密钥。仅使用可信脚本和依赖。</small>
-    <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}加入后台队列，每次启动时再次执行。先补装系统库，再运行脚本，总限时 10 分钟。两项均可留空。</small>`,
+    <small>${pending ? '脚本待确认，请先检查内容。确认后' : '保存后'}加入后台队列。启动时先补装系统库、恢复 Node.js 和 Python 依赖，再运行脚本，总限时 10 分钟。浏览器需由脚本重新安装。</small>`,
     async (v) => {
       const button = $('[type=submit]', form)
       const system_packages = [...new Set(v.libraries.split(/[\s,]+/).filter(Boolean))]
@@ -1254,6 +1254,8 @@ async function action(act, id) {
       return render()
     case 'libraries':
       return startupInstall()
+    case 'retryStartup':
+      return enqueueInstall('packages/system', {})
     case 'editTags':
       return editTags()
     case 'edit':
