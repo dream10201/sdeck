@@ -703,6 +703,7 @@ function showFile() {
     numbers = $('#lines'),
     code = $('#highlight')
   input.value = text
+  editor.text = input.value
   const lineHeight = parseFloat(getComputedStyle(input).lineHeight)
   let lines = [],
     firstLine = -1,
